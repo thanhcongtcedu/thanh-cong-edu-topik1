@@ -365,9 +365,15 @@
       stuClassFilter: 'all',
       stuSearch: '',
       selectedStuId: 'stu_1',
+      selectedStuIds: [],
+      stuNotice: '',
       inspectAttemptId: null,
       showAddClassModal: false,
+      editingClassId: null,
       showAddStuModal: false,
+      editingStuId: null,
+      showBulkStuModal: false,
+      showBulkMoveModal: false,
 
       // Student Mobile Portal
       studentPortalTab: 'join', // 'join' | 'history'
@@ -502,6 +508,36 @@
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'KetQua_TOPIK_I');
       XLSX.writeFile(wb, `${prefix}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    }
+
+    function nextStudentCode(students, offset) {
+      let maxNum = 0;
+      students.forEach((s) => {
+        const m = String(s.studentCode || '').match(/(\d+)$/);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      });
+      return 'TCE' + String(maxNum + 1 + (offset || 0)).padStart(3, '0');
+    }
+
+    function downloadStudentTemplateExcel() {
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet([
+        { MaHocSinh: 'TCE009', HoTen: 'Nguyễn Minh Quân', SoDienThoai: '0912345678' },
+        { MaHocSinh: 'TCE010', HoTen: 'Trần Thị Ngọc Hà', SoDienThoai: '0987654321' },
+      ]);
+      XLSX.utils.book_append_sheet(wb, ws, 'DanhSachHocSinh');
+      XLSX.writeFile(wb, 'Mau_Danh_Sach_Hoc_Sinh_ThanhCongEdu.xlsx');
+    }
+
+    function exportClassRosterExcel(label, students) {
+      const rows = students.map((s, i) => ({
+        STT: i + 1, MaHocSinh: s.studentCode, HoTen: s.fullName,
+        Lop: s.className, SoDienThoai: s.phone || '',
+      }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'DanhSachLop');
+      const safe = (label || 'TatCaLop').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 30);
+      XLSX.writeFile(wb, `DanhSach_${safe}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     }
 
     // =========================================================================
@@ -660,8 +696,10 @@
           </div>
         </div>
         ${state.editingExam ? renderExamBuilderModal() : ''}
-        ${state.showAddClassModal ? renderAddClassModal() : ''}
-        ${state.showAddStuModal ? renderAddStudentModal(data) : ''}
+        ${state.showAddClassModal || state.editingClassId ? renderClassModal(data) : ''}
+        ${state.showAddStuModal || state.editingStuId ? renderStudentModal(data) : ''}
+        ${state.showBulkStuModal ? renderBulkAddStudentsModal(data) : ''}
+        ${state.showBulkMoveModal ? renderBulkMoveStudentsModal(data) : ''}
         ${state.inspectAttemptId ? renderInspectAttemptModal(data) : ''}
       `;
     }
@@ -1254,61 +1292,141 @@
     }
 
     function renderStudentsHistory(data) {
+      const activeClass = state.stuClassFilter !== 'all'
+        ? data.classes.find((c) => c.id === state.stuClassFilter) || null
+        : null;
+      if (state.stuClassFilter !== 'all' && !activeClass) state.stuClassFilter = 'all';
+
       const list = data.students.filter((s) => {
         if (state.stuClassFilter !== 'all' && s.classId !== state.stuClassFilter) return false;
         const q = state.stuSearch.toLowerCase();
-        return !q || s.fullName.toLowerCase().includes(q) || s.studentCode.toLowerCase().includes(q);
+        return !q || s.fullName.toLowerCase().includes(q) || s.studentCode.toLowerCase().includes(q) || (s.phone || '').includes(q);
       });
-      const stu = data.students.find((s) => s.id === state.selectedStuId) || list[0];
+      const stu = list.find((s) => s.id === state.selectedStuId) || list[0] || null;
       const sAtts = stu ? data.attempts.filter((a) => a.studentId === stu.id || a.studentCode === stu.studentCode) : [];
       const hi = sAtts.length ? Math.max(...sAtts.map((a) => a.totalScore)) : 0;
       const avg = sAtts.length ? Math.round(sAtts.reduce((s, a) => s + a.totalScore, 0) / sAtts.length) : 0;
+
+      const selectedSet = new Set(state.selectedStuIds.filter((id) => list.some((s) => s.id === id)));
+      const selectedCount = selectedSet.size;
+      const allSelected = list.length > 0 && selectedCount === list.length;
 
       return `
         <div class="space-y-5">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 class="text-xl font-extrabold text-slate-900">Học sinh & Lịch sử điểm thi TOPIK I</h2>
-              <p class="text-sm text-slate-500">Theo dõi biểu đồ tiến bộ và lưu toàn bộ lịch sử bài thi của từng học sinh</p>
+              <h2 class="text-xl font-extrabold text-slate-900">Quản lý Lớp học, Thêm/Bớt Học sinh & Lịch sử điểm</h2>
+              <p class="text-sm text-slate-500">Giáo viên dễ dàng điều chỉnh danh sách từng lớp: thêm/xóa từng em, dán danh sách hàng loạt, nhập Excel hoặc chuyển lớp</p>
             </div>
-            <div class="flex gap-2">
-              <button data-action="open-add-class" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold">+ Tạo lớp</button>
-              <button data-action="open-add-stu" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white">+ Thêm học sinh</button>
+            <div class="flex flex-wrap gap-2">
+              <button data-action="open-add-class" class="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50">+ Tạo lớp mới</button>
+              <button data-action="open-add-stu" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow hover:bg-blue-700">+ Thêm 1 học sinh</button>
+              <button data-action="open-bulk-stu" class="rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow hover:bg-indigo-700">📋 Dán DS thêm nhanh</button>
+              <button data-action="dl-stu-tpl" class="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50">⬇ Excel mẫu HS</button>
+              <label class="cursor-pointer rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white shadow hover:bg-emerald-700">📊 Nhập Excel HS<input id="impStuExcel" type="file" accept=".xlsx,.xls,.csv" class="hidden" /></label>
             </div>
           </div>
 
-          <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            <div class="flex max-h-[75vh] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-4">
-              <div class="space-y-2 border-b p-3">
-                <select id="stuClsSel" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold">
-                  <option value="all">Tất cả lớp (${data.students.length} HS)</option>
-                  ${data.classes.map((c) => `<option value="${esc(c.id)}" ${state.stuClassFilter === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
-                </select>
-                <input id="stuSearchInp" value="${esc(state.stuSearch)}" placeholder="Tìm mã HS hoặc tên..." class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs" />
+          ${state.stuNotice ? `<div class="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-emerald-800"><span>✓ ${esc(state.stuNotice)}</span><button data-action="clear-stu-notice" class="underline">Đóng</button></div>` : ''}
+
+          <!-- Class Filter Tabs (Giáo viên chọn lớp để điều chỉnh danh sách) -->
+          <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="mb-2.5 flex items-center justify-between">
+              <span class="text-xs font-extrabold uppercase tracking-wider text-slate-500">Danh sách lớp học (${data.classes.length} lớp)</span>
+              <button data-action="export-class-roster" class="text-xs font-bold text-emerald-700 hover:underline">⬇ Xuất danh sách lớp hiện tại (Excel)</button>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button data-cls-tab="all" class="rounded-xl border px-3.5 py-2 text-xs font-bold transition ${state.stuClassFilter === 'all' ? 'border-tce-deep bg-tce-deep text-white shadow' : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'}">
+                Tất cả các lớp <span class="ml-1 rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">${data.students.length}</span>
+              </button>
+              ${data.classes.map((c) => {
+                const cnt = data.students.filter((s) => s.classId === c.id).length;
+                const active = state.stuClassFilter === c.id;
+                return `
+                  <button data-cls-tab="${esc(c.id)}" class="rounded-xl border px-3.5 py-2 text-xs font-bold transition ${active ? 'border-blue-600 bg-blue-600 text-white shadow' : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300 hover:bg-blue-50/40'}">
+                    ${esc(c.name)} <span class="ml-1 rounded-full px-1.5 py-0.5 text-[10px] ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'}">${cnt} HS</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+
+            ${activeClass ? `
+              <div class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/60 px-4 py-3">
+                <div>
+                  <div class="text-xs font-extrabold text-blue-950">Đang quản lý lớp: ${esc(activeClass.name)}</div>
+                  <div class="text-[11px] text-blue-700">Phụ trách: <strong>${esc(activeClass.teacherName || 'GV Thành Công Edu')}</strong> · Sĩ số hiện tại: <strong>${list.length} học sinh</strong></div>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                  <button data-edit-cls="${esc(activeClass.id)}" class="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100">✏️ Sửa tên lớp</button>
+                  <button data-del-cls="${esc(activeClass.id)}" class="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50">🗑 Xóa lớp này</button>
+                </div>
               </div>
+            ` : ''}
+          </div>
+
+          <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <!-- Left Student Roster with Add/Edit/Delete/Multi-Select -->
+            <div class="flex max-h-[76vh] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-5">
+              <div class="space-y-2.5 border-b p-3">
+                <input id="stuSearchInp" value="${esc(state.stuSearch)}" placeholder="Tìm theo mã HS, họ tên hoặc SĐT..." class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-blue-500 focus:outline-none" />
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <label class="flex cursor-pointer items-center gap-1.5 font-semibold text-slate-600">
+                    <input id="stuSelectAllChk" type="checkbox" ${allSelected ? 'checked' : ''} class="h-3.5 w-3.5 rounded" />
+                    Chọn tất cả (${list.length})
+                  </label>
+                  ${selectedCount > 0 ? `
+                    <div class="flex gap-1.5">
+                      <button data-action="open-bulk-move" class="rounded-lg bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-700 hover:bg-blue-100">🔀 Chuyển lớp (${selectedCount})</button>
+                      <button data-action="bulk-del-stu" class="rounded-lg bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100">🗑 Xóa (${selectedCount})</button>
+                    </div>
+                  ` : `<span class="text-[11px] text-slate-400">Tick ô vuông để xóa / chuyển nhiều em</span>`}
+                </div>
+              </div>
+
               <div class="flex-1 space-y-1.5 overflow-y-auto p-2.5">
-                ${list.map((s) => {
+                ${list.length === 0 ? `
+                  <div class="py-10 text-center text-xs text-slate-400">
+                    Lớp này chưa có học sinh nào.<br/>Nhấn <strong>"+ Thêm 1 học sinh"</strong> hoặc <strong>"📋 Dán DS thêm nhanh"</strong> ở trên!
+                  </div>
+                ` : list.map((s) => {
                   const sa = data.attempts.filter((a) => a.studentId === s.id || a.studentCode === s.studentCode);
+                  const isPicked = stu && stu.id === s.id;
+                  const isChecked = selectedSet.has(s.id);
                   return `
-                    <button data-pick-stu="${esc(s.id)}" class="flex w-full items-center justify-between rounded-xl border p-3 text-left ${stu && stu.id === s.id ? 'border-blue-600 bg-blue-50' : 'border-slate-100 hover:bg-slate-50'}">
-                      <div><div class="text-sm font-bold">${esc(s.fullName)}</div><div class="text-[11px] text-slate-500"><strong class="font-mono text-blue-700">${esc(s.studentCode)}</strong> · ${sa.length} lần thi</div></div>
-                      ${sa[0] ? `<span class="rounded-lg bg-slate-100 px-2 py-0.5 text-xs font-extrabold">${sa[0].totalScore}đ</span>` : ''}
-                    </button>
+                    <div class="flex items-center gap-2 rounded-xl border p-2.5 transition ${isPicked ? 'border-blue-600 bg-blue-50/70 shadow-sm' : 'border-slate-100 bg-white hover:bg-slate-50'}">
+                      <input type="checkbox" data-chk-stu="${esc(s.id)}" ${isChecked ? 'checked' : ''} class="h-4 w-4 shrink-0 cursor-pointer rounded" />
+                      <button data-pick-stu="${esc(s.id)}" class="min-w-0 flex-1 text-left">
+                        <div class="truncate text-sm font-bold text-slate-900">${esc(s.fullName)}</div>
+                        <div class="truncate text-[11px] text-slate-500">
+                          <strong class="font-mono text-blue-700">${esc(s.studentCode)}</strong> · ${esc(s.className)} · ${sa.length} lần thi
+                        </div>
+                      </button>
+                      <div class="flex shrink-0 items-center gap-1">
+                        ${sa[0] ? `<span class="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-extrabold text-slate-700">${sa[0].totalScore}đ</span>` : ''}
+                        <button data-edit-stu="${esc(s.id)}" title="Sửa / Chuyển lớp" class="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold text-slate-600 hover:bg-blue-50 hover:text-blue-700">✏️</button>
+                        <button data-del-stu="${esc(s.id)}" title="Xóa học sinh khỏi lớp" class="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50">🗑</button>
+                      </div>
+                    </div>
                   `;
                 }).join('')}
               </div>
             </div>
 
+            <!-- Right Student Score History Profile -->
             ${stu ? `
-              <div class="space-y-4 lg:col-span-8">
+              <div class="space-y-4 lg:col-span-7">
                 <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                   <div class="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <span class="rounded bg-blue-100 px-2 py-0.5 font-mono text-xs font-extrabold text-blue-800">${esc(stu.studentCode)}</span>
                       <h3 class="mt-1 text-xl font-extrabold">${esc(stu.fullName)}</h3>
-                      <div class="text-xs text-slate-500">Lớp: <strong>${esc(stu.className)}</strong></div>
+                      <div class="text-xs text-slate-500">Lớp: <strong>${esc(stu.className)}</strong>${stu.phone ? ` · SĐT: ${esc(stu.phone)}` : ''}</div>
                     </div>
-                    ${sAtts.length ? `<button data-export-stu="${esc(stu.studentCode)}" class="rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800">⬇ Xuất Excel điểm HS</button>` : ''}
+                    <div class="flex flex-wrap gap-1.5">
+                      <button data-edit-stu="${esc(stu.id)}" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100">✏️ Sửa / Chuyển lớp</button>
+                      <button data-del-stu="${esc(stu.id)}" class="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100">🗑 Xóa HS</button>
+                      ${sAtts.length ? `<button data-export-stu="${esc(stu.studentCode)}" class="rounded-xl bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">⬇ Excel điểm</button>` : ''}
+                    </div>
                   </div>
                   <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <div class="rounded-xl bg-slate-50 p-3"><div class="text-[11px] text-slate-500">Số lần thi</div><div class="text-2xl font-extrabold">${sAtts.length}</div></div>
@@ -1327,24 +1445,26 @@
 
                 <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
                   <div class="border-b px-5 py-3 text-sm font-bold">Lịch sử các lần thi (${sAtts.length})</div>
-                  <table class="w-full text-left text-xs">
-                    <thead class="bg-slate-50 uppercase text-slate-500"><tr><th class="px-4 py-2.5">Ngày</th><th class="px-4 py-2.5">Đề thi</th><th class="px-4 py-2.5">Nghe/Đọc</th><th class="px-4 py-2.5">Tổng</th><th class="px-4 py-2.5">Xếp loại</th><th class="px-4 py-2.5 text-right">Xem</th></tr></thead>
-                    <tbody class="divide-y divide-slate-100">
-                      ${sAtts.map((a) => `
-                        <tr>
-                          <td class="px-4 py-2.5 text-slate-500">${fmtDate(a.submittedAt)}</td>
-                          <td class="px-4 py-2.5 font-bold">${esc(a.examTitle)}</td>
-                          <td class="px-4 py-2.5">${a.listeningScore} / ${a.readingScore}</td>
-                          <td class="px-4 py-2.5 font-extrabold">${a.totalScore}/${a.totalMax}</td>
-                          <td class="px-4 py-2.5">${levelBadgeHtml(a.topikLevel)}</td>
-                          <td class="px-4 py-2.5 text-right"><button data-inspect-att="${esc(a.id)}" class="rounded-lg bg-blue-50 px-2.5 py-1 font-bold text-blue-700">Chỗ sai</button></td>
-                        </tr>
-                      `).join('')}
-                    </tbody>
-                  </table>
+                  ${sAtts.length === 0 ? `<div class="py-8 text-center text-xs text-slate-400">Học sinh này chưa có lần thi nào.</div>` : `
+                    <table class="w-full text-left text-xs">
+                      <thead class="bg-slate-50 uppercase text-slate-500"><tr><th class="px-4 py-2.5">Ngày</th><th class="px-4 py-2.5">Đề thi</th><th class="px-4 py-2.5">Nghe/Đọc</th><th class="px-4 py-2.5">Tổng</th><th class="px-4 py-2.5">Xếp loại</th><th class="px-4 py-2.5 text-right">Xem</th></tr></thead>
+                      <tbody class="divide-y divide-slate-100">
+                        ${sAtts.map((a) => `
+                          <tr>
+                            <td class="px-4 py-2.5 text-slate-500">${fmtDate(a.submittedAt)}</td>
+                            <td class="px-4 py-2.5 font-bold">${esc(a.examTitle)}</td>
+                            <td class="px-4 py-2.5">${a.listeningScore} / ${a.readingScore}</td>
+                            <td class="px-4 py-2.5 font-extrabold">${a.totalScore}/${a.totalMax}</td>
+                            <td class="px-4 py-2.5">${levelBadgeHtml(a.topikLevel)}</td>
+                            <td class="px-4 py-2.5 text-right"><button data-inspect-att="${esc(a.id)}" class="rounded-lg bg-blue-50 px-2.5 py-1 font-bold text-blue-700">Chỗ sai</button></td>
+                          </tr>
+                        `).join('')}
+                      </tbody>
+                    </table>
+                  `}
                 </div>
               </div>
-            ` : ''}
+            ` : `<div class="flex items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-sm text-slate-400 lg:col-span-7">Chọn một học sinh bên trái hoặc thêm học sinh mới vào lớp.</div>`}
           </div>
         </div>
       `;
@@ -1373,35 +1493,99 @@
       `;
     }
 
-    function renderAddClassModal() {
+    function renderClassModal(data) {
+      const editing = state.editingClassId ? data.classes.find((c) => c.id === state.editingClassId) : null;
       return `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div class="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-2xl">
-            <h3 class="text-base font-extrabold">Tạo lớp học mới</h3>
-            <input id="newClsName" placeholder="VD: TOPIK I - K26 (Cấp tốc)" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
-            <input id="newClsTeacher" value="Cô Nguyễn Minh Anh" placeholder="Giáo viên phụ trách" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+            <h3 class="text-base font-extrabold">${editing ? 'Chỉnh sửa thông tin lớp' : 'Tạo lớp học mới'}</h3>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Tên lớp *</label>
+              <input id="newClsName" value="${esc(editing ? editing.name : '')}" placeholder="VD: TOPIK I - K26 (Cấp tốc)" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Giáo viên phụ trách</label>
+              <input id="newClsTeacher" value="${esc(editing ? (editing.teacherName || '') : 'Cô Nguyễn Minh Anh')}" placeholder="Giáo viên phụ trách" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+            </div>
             <div class="flex justify-end gap-2">
               <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
-              <button data-action="confirm-add-class" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">Lưu lớp</button>
+              <button data-action="confirm-save-class" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">${editing ? 'Lưu thay đổi' : 'Tạo lớp'}</button>
             </div>
           </div>
         </div>
       `;
     }
 
-    function renderAddStudentModal(data) {
+    function renderStudentModal(data) {
+      const editing = state.editingStuId ? data.students.find((s) => s.id === state.editingStuId) : null;
+      const defaultClsId = editing
+        ? editing.classId
+        : (state.stuClassFilter !== 'all' ? state.stuClassFilter : (data.classes[0] ? data.classes[0].id : ''));
       return `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div class="w-full max-w-md space-y-3 rounded-2xl bg-white p-6 shadow-2xl">
-            <h3 class="text-base font-extrabold">Thêm học sinh mới</h3>
-            <input id="newStuCode" placeholder="Mã HS (bỏ trống tự sinh VD: TCE009)" class="w-full rounded-xl border px-3 py-2 font-mono text-sm uppercase" />
-            <input id="newStuName" placeholder="Họ và tên học sinh *" class="w-full rounded-xl border px-3 py-2 text-sm" />
-            <select id="newStuCls" class="w-full rounded-xl border px-3 py-2 text-sm">
-              ${data.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}
-            </select>
+            <h3 class="text-base font-extrabold">${editing ? 'Chỉnh sửa học sinh / Chuyển lớp' : 'Thêm học sinh mới vào lớp'}</h3>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Mã học sinh ${editing ? '' : '(bỏ trống tự sinh)'}</label>
+              <input id="newStuCode" value="${esc(editing ? editing.studentCode : '')}" placeholder="VD: ${nextStudentCode(data.students, 0)}" class="w-full rounded-xl border px-3 py-2 font-mono text-sm uppercase" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Họ và tên học sinh *</label>
+              <input id="newStuName" value="${esc(editing ? editing.fullName : '')}" placeholder="VD: Nguyễn Văn An" class="w-full rounded-xl border px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Số điện thoại (tùy chọn)</label>
+              <input id="newStuPhone" value="${esc(editing ? (editing.phone || '') : '')}" placeholder="09..." class="w-full rounded-xl border px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Thuộc lớp</label>
+              <select id="newStuCls" class="w-full rounded-xl border px-3 py-2 text-sm font-semibold">
+                ${data.classes.map((c) => `<option value="${esc(c.id)}" ${c.id === defaultClsId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+              </select>
+            </div>
             <div class="flex justify-end gap-2 pt-2">
               <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
-              <button data-action="confirm-add-stu" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">Thêm</button>
+              <button data-action="confirm-save-stu" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">${editing ? 'Lưu thay đổi' : 'Thêm vào lớp'}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderBulkAddStudentsModal(data) {
+      const defaultClsId = state.stuClassFilter !== 'all' ? state.stuClassFilter : (data.classes[0] ? data.classes[0].id : '');
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div class="w-full max-w-lg space-y-3 rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 class="text-base font-extrabold">📋 Thêm nhanh nhiều học sinh theo lớp</h3>
+            <p class="text-xs text-slate-500">Dán danh sách từ Zalo / Word / Excel — <strong>mỗi dòng 1 học sinh</strong> (hỗ trợ kiểu <code>Nguyễn Văn A</code> hoặc <code>TCE015 - Nguyễn Văn A - 0912345678</code>).</p>
+            <div>
+              <label class="mb-1 block text-xs font-semibold text-slate-600">Chọn lớp cần thêm vào</label>
+              <select id="bulkStuCls" class="w-full rounded-xl border px-3 py-2 text-sm font-semibold">
+                ${data.classes.map((c) => `<option value="${esc(c.id)}" ${c.id === defaultClsId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+              </select>
+            </div>
+            <textarea id="bulkStuLines" rows="7" placeholder="Nguyễn Văn An&#10;Trần Thị Bình&#10;Lê Minh Cường - 0987112233&#10;TCE020 - Phạm Gia Hân" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"></textarea>
+            <div class="flex justify-end gap-2 pt-1">
+              <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
+              <button data-action="confirm-bulk-stu" class="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700">+ Thêm danh sách vào lớp</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderBulkMoveStudentsModal(data) {
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div class="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 class="text-base font-extrabold">🔀 Chuyển ${state.selectedStuIds.length} học sinh sang lớp khác</h3>
+            <select id="bulkMoveTargetCls" class="w-full rounded-xl border px-3 py-2.5 text-sm font-semibold">
+              ${data.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}
+            </select>
+            <div class="flex justify-end gap-2">
+              <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
+              <button data-action="confirm-bulk-move" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">Xác nhận chuyển lớp</button>
             </div>
           </div>
         </div>
@@ -1810,7 +1994,55 @@
       const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
       bind('examSearchInput', 'input', (e) => { state.examSearch = e.target.value; render(); });
       bind('stuSearchInp', 'input', (e) => { state.stuSearch = e.target.value; render(); });
-      bind('stuClsSel', 'change', (e) => { state.stuClassFilter = e.target.value; render(); });
+      bind('stuSelectAllChk', 'change', (e) => {
+        const data = getData();
+        const visible = data.students.filter((s) => {
+          if (state.stuClassFilter !== 'all' && s.classId !== state.stuClassFilter) return false;
+          const q = state.stuSearch.toLowerCase();
+          return !q || s.fullName.toLowerCase().includes(q) || s.studentCode.toLowerCase().includes(q) || (s.phone || '').includes(q);
+        });
+        state.selectedStuIds = e.target.checked ? visible.map((s) => s.id) : [];
+        render();
+      });
+      document.querySelectorAll('[data-chk-stu]').forEach((chk) => {
+        chk.addEventListener('change', (e) => {
+          const id = e.target.dataset.chkStu;
+          if (e.target.checked) {
+            if (!state.selectedStuIds.includes(id)) state.selectedStuIds.push(id);
+          } else {
+            state.selectedStuIds = state.selectedStuIds.filter((x) => x !== id);
+          }
+          render();
+        });
+      });
+      bind('impStuExcel', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        const data = getData();
+        const targetCls = (state.stuClassFilter !== 'all' ? data.classes.find((c) => c.id === state.stuClassFilter) : null) || data.classes[0];
+        if (!targetCls) { alert('Vui lòng tạo ít nhất 1 lớp trước khi nhập học sinh!'); return; }
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+        const stus = data.students;
+        let added = 0;
+        rows.forEach((r) => {
+          const name = String(r.HoTen || r.FullName || r.Ten || r['Họ tên'] || '').trim();
+          if (!name) return;
+          const rawCode = String(r.MaHocSinh || r.MaHS || r.Code || r['Mã HS'] || '').trim().toUpperCase();
+          const code = rawCode || nextStudentCode(stus, 0);
+          const phone = String(r.SoDienThoai || r.SDT || r.Phone || '').trim();
+          stus.push({ id: genId('stu'), studentCode: code, fullName: name, classId: targetCls.id, className: targetCls.name, phone: phone || undefined });
+          added++;
+        });
+        if (added > 0) {
+          writeStore(LS.students, stus);
+          state.stuClassFilter = targetCls.id;
+          state.stuNotice = `Đã nhập ${added} học sinh từ file Excel vào lớp "${targetCls.name}"!`;
+          render();
+        } else {
+          alert('Không tìm thấy cột HoTen hợp lệ trong file Excel. Hãy tải file Excel mẫu HS để xem cấu trúc chuẩn.');
+        }
+      });
       bind('revSessionSel', 'change', (e) => { state.reviewRoomCode = e.target.value; state.reviewQNum = null; render(); });
       bind('revOnlyWrongChk', 'change', (e) => { state.reviewOnlyWrong = e.target.checked; render(); });
       bind('stuRoomInput', 'input', (e) => { state.studentRoomInput = e.target.value; });
@@ -1907,7 +2139,7 @@
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
@@ -2076,34 +2308,164 @@
         return;
       }
 
-      // Students & History
+      // Students & Class Roster Management
+      if (d.clsTab) { state.stuClassFilter = d.clsTab; state.selectedStuIds = []; render(); return; }
       if (d.pickStu) { state.selectedStuId = d.pickStu; render(); return; }
+      if (d.action === 'clear-stu-notice') { state.stuNotice = ''; render(); return; }
+      if (d.action === 'dl-stu-tpl') { downloadStudentTemplateExcel(); return; }
+      if (d.action === 'export-class-roster') {
+        const activeCls = state.stuClassFilter !== 'all' ? data.classes.find((c) => c.id === state.stuClassFilter) : null;
+        const rows = state.stuClassFilter === 'all' ? data.students : data.students.filter((s) => s.classId === state.stuClassFilter);
+        exportClassRosterExcel(activeCls ? activeCls.name : 'TatCaLop', rows);
+        return;
+      }
       if (d.exportStu) {
         const sa = data.attempts.filter((a) => a.studentCode === d.exportStu);
         exportAttemptsExcel('LichSuDiem_' + d.exportStu, sa); return;
       }
       if (d.inspectAtt) { state.inspectAttemptId = d.inspectAtt; render(); return; }
-      if (d.action === 'open-add-class') { state.showAddClassModal = true; render(); return; }
-      if (d.action === 'open-add-stu') { state.showAddStuModal = true; render(); return; }
-      if (d.action === 'close-modals') { state.showAddClassModal = false; state.showAddStuModal = false; state.inspectAttemptId = null; render(); return; }
-      if (d.action === 'confirm-add-class') {
-        const name = (document.getElementById('newClsName') || {}).value.trim();
-        if (!name) return;
-        const cls = data.classes;
-        cls.unshift({ id: genId('cls'), name, teacherName: (document.getElementById('newClsTeacher') || {}).value.trim() || 'GV Thành Công Edu', createdAt: new Date().toISOString() });
-        writeStore(LS.classes, cls);
-        state.showAddClassModal = false; render(); return;
+      if (d.action === 'open-add-class') { state.showAddClassModal = true; state.editingClassId = null; render(); return; }
+      if (d.editCls) { state.editingClassId = d.editCls; state.showAddClassModal = false; render(); return; }
+      if (d.delCls) {
+        const target = data.classes.find((c) => c.id === d.delCls);
+        if (!target) return;
+        const members = data.students.filter((s) => s.classId === target.id);
+        if (!confirm(`Xóa lớp "${target.name}"${members.length ? ` cùng ${members.length} học sinh trong lớp này` : ''}?`)) return;
+        writeStore(LS.classes, data.classes.filter((c) => c.id !== target.id));
+        writeStore(LS.students, data.students.filter((s) => s.classId !== target.id));
+        state.stuClassFilter = 'all';
+        state.selectedStuIds = [];
+        state.stuNotice = `Đã xóa lớp "${target.name}" (${members.length} học sinh).`;
+        render(); return;
       }
-      if (d.action === 'confirm-add-stu') {
+      if (d.action === 'open-add-stu') { state.showAddStuModal = true; state.editingStuId = null; render(); return; }
+      if (d.editStu) { state.editingStuId = d.editStu; state.showAddStuModal = false; render(); return; }
+      if (d.delStu) {
+        const target = data.students.find((s) => s.id === d.delStu);
+        if (!target || !confirm(`Xóa học sinh "${target.fullName}" (${target.studentCode}) khỏi lớp ${target.className}?`)) return;
+        const nextStus = data.students.filter((s) => s.id !== target.id);
+        writeStore(LS.students, nextStus);
+        state.selectedStuIds = state.selectedStuIds.filter((id) => id !== target.id);
+        if (state.selectedStuId === target.id) state.selectedStuId = nextStus[0] ? nextStus[0].id : '';
+        state.stuNotice = `Đã xóa học sinh "${target.fullName}" khỏi danh sách lớp.`;
+        render(); return;
+      }
+      if (d.action === 'open-bulk-stu') { state.showBulkStuModal = true; render(); return; }
+      if (d.action === 'open-bulk-move') { if (state.selectedStuIds.length) { state.showBulkMoveModal = true; render(); } return; }
+      if (d.action === 'bulk-del-stu') {
+        const cnt = state.selectedStuIds.length;
+        if (!cnt || !confirm(`Xóa ${cnt} học sinh đã chọn khỏi danh sách lớp?`)) return;
+        const delSet = new Set(state.selectedStuIds);
+        const nextStus = data.students.filter((s) => !delSet.has(s.id));
+        writeStore(LS.students, nextStus);
+        state.selectedStuIds = [];
+        state.stuNotice = `Đã xóa ${cnt} học sinh khỏi danh sách.`;
+        render(); return;
+      }
+      if (d.action === 'close-modals') {
+        state.showAddClassModal = false; state.editingClassId = null;
+        state.showAddStuModal = false; state.editingStuId = null;
+        state.showBulkStuModal = false; state.showBulkMoveModal = false;
+        state.inspectAttemptId = null; render(); return;
+      }
+      if (d.action === 'confirm-save-class') {
+        const name = (document.getElementById('newClsName') || {}).value.trim();
+        const teacherName = (document.getElementById('newClsTeacher') || {}).value.trim() || 'GV Thành Công Edu';
+        if (!name) return;
+        const clsList = data.classes;
+        if (state.editingClassId) {
+          const idx = clsList.findIndex((c) => c.id === state.editingClassId);
+          if (idx >= 0) {
+            clsList[idx] = { ...clsList[idx], name, teacherName };
+            writeStore(LS.classes, clsList);
+            // Cập nhật tên lớp đồng bộ cho toàn bộ học sinh thuộc lớp này
+            const stus = data.students.map((s) => s.classId === state.editingClassId ? { ...s, className: name } : s);
+            writeStore(LS.students, stus);
+            state.stuNotice = `Đã cập nhật tên lớp thành "${name}".`;
+          }
+        } else {
+          const newCls = { id: genId('cls'), name, teacherName, createdAt: new Date().toISOString() };
+          clsList.unshift(newCls);
+          writeStore(LS.classes, clsList);
+          state.stuClassFilter = newCls.id;
+          state.stuNotice = `Đã tạo lớp mới "${name}".`;
+        }
+        state.showAddClassModal = false; state.editingClassId = null; render(); return;
+      }
+      if (d.action === 'confirm-save-stu') {
         const name = (document.getElementById('newStuName') || {}).value.trim();
         if (!name) return;
         const clsId = (document.getElementById('newStuCls') || {}).value;
         const cls = data.classes.find((c) => c.id === clsId) || data.classes[0];
-        const code = ((document.getElementById('newStuCode') || {}).value.trim() || `TCE${String(data.students.length + 1).padStart(3, '0')}`).toUpperCase();
+        const phone = ((document.getElementById('newStuPhone') || {}).value || '').trim();
         const stus = data.students;
-        const item = { id: genId('stu'), studentCode: code, fullName: name, classId: cls ? cls.id : 'all', className: cls ? cls.name : 'TOPIK I' };
-        stus.push(item); writeStore(LS.students, stus);
-        state.selectedStuId = item.id; state.showAddStuModal = false; render(); return;
+        if (state.editingStuId) {
+          const idx = stus.findIndex((s) => s.id === state.editingStuId);
+          if (idx >= 0) {
+            const code = ((document.getElementById('newStuCode') || {}).value.trim() || stus[idx].studentCode).toUpperCase();
+            stus[idx] = { ...stus[idx], studentCode: code, fullName: name, phone: phone || undefined, classId: cls ? cls.id : stus[idx].classId, className: cls ? cls.name : stus[idx].className };
+            writeStore(LS.students, stus);
+            state.stuNotice = `Đã cập nhật thông tin học sinh "${name}" (${cls ? cls.name : ''}).`;
+          }
+        } else {
+          const code = ((document.getElementById('newStuCode') || {}).value.trim() || nextStudentCode(stus, 0)).toUpperCase();
+          const item = { id: genId('stu'), studentCode: code, fullName: name, phone: phone || undefined, classId: cls ? cls.id : 'all', className: cls ? cls.name : 'TOPIK I' };
+          stus.push(item); writeStore(LS.students, stus);
+          state.selectedStuId = item.id;
+          state.stuNotice = `Đã thêm "${name}" (${code}) vào lớp "${item.className}".`;
+        }
+        state.showAddStuModal = false; state.editingStuId = null; render(); return;
+      }
+      if (d.action === 'confirm-bulk-stu') {
+        const clsId = (document.getElementById('bulkStuCls') || {}).value;
+        const cls = data.classes.find((c) => c.id === clsId) || data.classes[0];
+        const raw = ((document.getElementById('bulkStuLines') || {}).value || '');
+        const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (!lines.length || !cls) return;
+        const stus = data.students;
+        let added = 0;
+        lines.forEach((line) => {
+          const parts = line.split(/\s*[-–|,\t]\s*/).map((p) => p.trim()).filter(Boolean);
+          let code = '', fullName = '', phone = '';
+          if (parts.length === 1) {
+            fullName = parts[0];
+          } else if (/^[A-Za-z]{2,}\d+$/i.test(parts[0])) {
+            code = parts[0].toUpperCase();
+            fullName = parts[1] || '';
+            phone = parts[2] || '';
+          } else {
+            fullName = parts[0];
+            phone = parts[1] || '';
+          }
+          if (!fullName) return;
+          stus.push({
+            id: genId('stu'),
+            studentCode: code || nextStudentCode(stus, 0),
+            fullName,
+            phone: phone || undefined,
+            classId: cls.id,
+            className: cls.name,
+          });
+          added++;
+        });
+        if (added > 0) {
+          writeStore(LS.students, stus);
+          state.stuClassFilter = cls.id;
+          state.stuNotice = `Đã thêm nhanh ${added} học sinh vào lớp "${cls.name}"!`;
+        }
+        state.showBulkStuModal = false; render(); return;
+      }
+      if (d.action === 'confirm-bulk-move') {
+        const targetId = (document.getElementById('bulkMoveTargetCls') || {}).value;
+        const targetCls = data.classes.find((c) => c.id === targetId);
+        if (!targetCls) return;
+        const moveSet = new Set(state.selectedStuIds);
+        const stus = data.students.map((s) => moveSet.has(s.id) ? { ...s, classId: targetCls.id, className: targetCls.name } : s);
+        writeStore(LS.students, stus);
+        state.stuClassFilter = targetCls.id;
+        state.stuNotice = `Đã chuyển ${moveSet.size} học sinh sang lớp "${targetCls.name}".`;
+        state.selectedStuIds = [];
+        state.showBulkMoveModal = false; render(); return;
       }
 
       // Settings
