@@ -26,7 +26,8 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js';document.head.appendChild(s);"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
   <style>
@@ -50,6 +51,9 @@
     // CONSTANTS & SAMPLE DATA (THÀNH CÔNG EDU — TOPIK I)
     // =========================================================================
     const OPT_SYM = ['①', '②', '③', '④'];
+    const TEACHER_PASSWORD = 'thanhcong123';
+    const TEACHER_AUTH_KEY = 'tce_topik1_teacher_authed';
+    const STUDENT_SESS_KEY = 'tce_topik1_student_session';
     const LS_PREFIX = 'tce_topik1_web_v1_';
     const LS = {
       init: LS_PREFIX + 'init',
@@ -65,6 +69,317 @@
     const syncChannel = typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel('tce_topik1_web_sync')
       : null;
+
+    // =========================================================================
+    // CLOUD REALTIME SYNC (MQTT WSS — ĐỒNG BỘ ĐIỆN THOẠI 4G/WIFI <-> MÁY TÍNH)
+    // =========================================================================
+    const MQTT_BROKERS = [
+      'wss://broker.emqx.io:8084/mqtt',
+      'wss://broker.hivemq.com:8884/mqtt',
+    ];
+    const MQTT_NS = 'tce/topik1/v2/room';
+    let mqttClient = null;
+    let mqttBrokerIdx = 0;
+    const subscribedTopics = new Set();
+
+    function getCloudStatusBadge() {
+      if (state.cloudStatus === 'connected') {
+        return '<span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-bold text-emerald-200"><span class="h-2 w-2 rounded-full bg-emerald-400"></span>Cloud Online</span>';
+      }
+      if (state.cloudStatus === 'connecting') {
+        return '<span class="inline-flex items-center gap-1.5 rounded-full bg-amber-400/20 px-2.5 py-0.5 text-[11px] font-bold text-amber-200"><span class="h-2 w-2 animate-pulse rounded-full bg-amber-300"></span>Đang kết nối Cloud...</span>';
+      }
+      return '<span class="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-bold text-rose-200"><span class="h-2 w-2 rounded-full bg-rose-400"></span>Ngoại tuyến</span>';
+    }
+
+    function sanitizeExamForCloud(exam) {
+      if (!exam) return null;
+      return {
+        ...exam,
+        listeningAudioUrl: exam.listeningAudioUrl && !exam.listeningAudioUrl.startsWith('idb://') && exam.listeningAudioUrl.length < 4000 ? exam.listeningAudioUrl : undefined,
+        attachedPdfUrl: exam.attachedPdfUrl && !exam.attachedPdfUrl.startsWith('idb://') && exam.attachedPdfUrl.length < 4000 ? exam.attachedPdfUrl : undefined,
+        questions: (exam.questions || []).map((q) => ({
+          ...q,
+          imageUrl: q.imageUrl && q.imageUrl.length < 20000 ? q.imageUrl : undefined,
+        })),
+      };
+    }
+
+    function ensureCloudConnected() {
+      if (typeof window.mqtt === 'undefined') return;
+      if (mqttClient && (mqttClient.connected || state.cloudStatus === 'connecting')) return;
+      state.cloudStatus = 'connecting';
+      const url = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+      try {
+        mqttClient = window.mqtt.connect(url, {
+          clientId: 'tce_topik1_' + Math.random().toString(36).slice(2, 10),
+          clean: true,
+          connectTimeout: 8000,
+          reconnectPeriod: 3500,
+          keepalive: 30,
+        });
+
+        mqttClient.on('connect', () => {
+          state.cloudStatus = 'connected';
+          subscribedTopics.forEach((tp) => {
+            try { mqttClient.subscribe(tp, { qos: 1 }); } catch {}
+          });
+          if (state.mode === 'teacher' && state.activeRoomCode) {
+            subscribeTeacherToRoom(state.activeRoomCode);
+            publishRoomStateToCloud(state.activeRoomCode);
+          }
+          if (state.mode === 'student' && state.studentRoomCode) {
+            subscribeStudentToRoom(state.studentRoomCode);
+          }
+          render();
+        });
+
+        mqttClient.on('reconnect', () => {
+          state.cloudStatus = 'connecting';
+          render();
+        });
+
+        mqttClient.on('offline', () => {
+          state.cloudStatus = 'offline';
+          render();
+        });
+
+        mqttClient.on('error', () => {
+          if (!mqttClient || !mqttClient.connected) {
+            mqttBrokerIdx = (mqttBrokerIdx + 1) % MQTT_BROKERS.length;
+          }
+        });
+
+        mqttClient.on('message', (topic, payloadBuf) => {
+          const raw = payloadBuf ? payloadBuf.toString('utf8') : '';
+          if (!raw) return;
+          let msg = null;
+          try { msg = JSON.parse(raw); } catch { return; }
+          handleCloudMessage(topic, msg);
+        });
+      } catch (err) {
+        console.warn('[TCE Cloud] MQTT connect error:', err);
+        state.cloudStatus = 'offline';
+      }
+    }
+
+    function subscribeTopic(topic) {
+      subscribedTopics.add(topic);
+      ensureCloudConnected();
+      if (mqttClient && mqttClient.connected) {
+        try { mqttClient.subscribe(topic, { qos: 1 }); } catch {}
+      }
+    }
+
+    function publishTopic(topic, dataObj, retain) {
+      ensureCloudConnected();
+      const payload = dataObj === null ? '' : JSON.stringify(dataObj);
+      if (mqttClient && mqttClient.connected) {
+        try { mqttClient.publish(topic, payload, { qos: 1, retain: !!retain }); } catch {}
+      }
+    }
+
+    function subscribeTeacherToRoom(roomCode) {
+      if (!roomCode) return;
+      subscribeTopic(`${MQTT_NS}/${roomCode}/student/+`);
+    }
+
+    function subscribeStudentToRoom(roomCode) {
+      if (!roomCode) return;
+      subscribeTopic(`${MQTT_NS}/${roomCode}/state`);
+    }
+
+    function publishRoomStateToCloud(roomCode) {
+      if (!roomCode) return;
+      const data = getData();
+      const room = data.rooms.find((r) => r.roomCode === roomCode);
+      if (!room) return;
+      const exam = data.exams.find((e) => e.id === room.examId);
+      const roster = room.classId === 'all'
+        ? data.students
+        : data.students.filter((s) => s.classId === room.classId);
+      const pList = data.participantsMap[roomCode] || [];
+      const feedbackMap = {};
+      pList.forEach((p) => { if (p.teacherFeedback) feedbackMap[p.attemptId] = p.teacherFeedback; });
+      data.attempts.forEach((a) => { if (a.roomCode === roomCode && a.teacherFeedback) feedbackMap[a.id] = a.teacherFeedback; });
+
+      publishTopic(`${MQTT_NS}/${roomCode}/state`, {
+        room,
+        exam: sanitizeExamForCloud(exam),
+        roster,
+        feedbackMap,
+        updatedAt: Date.now(),
+      }, true);
+    }
+
+    function publishStudentStateToCloud(roomCode, participant) {
+      if (!roomCode || !participant || !participant.attemptId) return;
+      publishTopic(`${MQTT_NS}/${roomCode}/student/${participant.attemptId}`, participant, true);
+    }
+
+    function clearRoomFromCloud(roomCode) {
+      if (!roomCode) return;
+      publishTopic(`${MQTT_NS}/${roomCode}/state`, null, true);
+    }
+
+    function handleCloudMessage(topic, msg) {
+      const parts = topic.split('/');
+      const roomCode = parts[4];
+      const kind = parts[5];
+      if (!roomCode || !kind) return;
+
+      // Student phone receiving Teacher's room + exam + roster + commands
+      if (kind === 'state' && msg.room) {
+        const rooms = readStore(LS.rooms, []);
+        const rIdx = rooms.findIndex((r) => r.roomCode === roomCode);
+        if (rIdx >= 0) rooms[rIdx] = msg.room; else rooms.unshift(msg.room);
+        localStorage.setItem(LS.rooms, JSON.stringify(rooms));
+
+        if (msg.exam && msg.exam.id) {
+          const exams = readStore(LS.exams, []);
+          const eIdx = exams.findIndex((e) => e.id === msg.exam.id);
+          if (eIdx >= 0) exams[eIdx] = msg.exam; else exams.unshift(msg.exam);
+          localStorage.setItem(LS.exams, JSON.stringify(exams));
+        }
+
+        if (Array.isArray(msg.roster) && msg.roster.length > 0) {
+          const stus = readStore(LS.students, []);
+          msg.roster.forEach((rs) => {
+            const si = stus.findIndex((x) => x.id === rs.id);
+            if (si >= 0) stus[si] = rs; else stus.push(rs);
+          });
+          localStorage.setItem(LS.students, JSON.stringify(stus));
+        }
+
+        // Sync personal feedback & handle teacher Force Submit on student phone
+        if (state.mode === 'student' && state.studentRoomCode === roomCode && state.studentAttemptId) {
+          const pMap = readStore(LS.participants, {});
+          const pList = pMap[roomCode] || [];
+          const me = pList.find((p) => p.attemptId === state.studentAttemptId);
+          if (me) {
+            if (msg.feedbackMap && msg.feedbackMap[me.attemptId]) {
+              me.teacherFeedback = msg.feedbackMap[me.attemptId];
+              localStorage.setItem(LS.participants, JSON.stringify(pMap));
+            }
+            const isDone = me.status === 'submitted' || me.status === 'force_submitted';
+            if (!isDone && (msg.room.status === 'ended' || msg.room.status === 'reviewing')) {
+              const ex = msg.exam || readStore(LS.exams, []).find((e) => e.id === msg.room.examId);
+              if (ex) submitStudentAttempt(msg.room, ex, me, true);
+            }
+          }
+        }
+
+        if (state.studentRoomCode === roomCode) {
+          state.studentRoomLoading = false;
+        }
+        render();
+        return;
+      }
+
+      // Teacher PC receiving live Student updates from phones
+      if (kind === 'student' && msg.attemptId) {
+        const pMap = readStore(LS.participants, {});
+        const list = pMap[roomCode] || [];
+        const idx = list.findIndex((p) => p.attemptId === msg.attemptId);
+        // Preserve teacherFeedback written by teacher
+        const existingFb = idx >= 0 ? list[idx].teacherFeedback : '';
+        const merged = { ...msg, teacherFeedback: msg.teacherFeedback || existingFb || '' };
+        if (idx >= 0) list[idx] = merged; else list.push(merged);
+        pMap[roomCode] = list;
+        localStorage.setItem(LS.participants, JSON.stringify(pMap));
+
+        // If student submitted from phone, save to Teacher's persistent score history (LS.attempts)
+        if (merged.status === 'submitted' || merged.status === 'force_submitted') {
+          const rooms = readStore(LS.rooms, []);
+          const room = rooms.find((r) => r.roomCode === roomCode);
+          const exams = readStore(LS.exams, []);
+          const exam = room ? exams.find((e) => e.id === room.examId) : null;
+          if (room && exam) {
+            const graded = gradeExam(exam, merged.answers || {});
+            const attempts = readStore(LS.attempts, []);
+            const rec = {
+              id: merged.attemptId, roomCode: room.roomCode, examId: exam.id, examTitle: exam.title,
+              studentId: merged.studentId, studentCode: merged.studentCode, studentName: merged.studentName,
+              classId: room.classId, className: merged.className || room.className,
+              answers: merged.answers || {}, ...graded,
+              tabLeaveCount: merged.tabLeaveCount || 0,
+              teacherFeedback: merged.teacherFeedback || '',
+              teacherNotesSnapshot: room.teacherNotes || {},
+              allowStudentReview: !!room.allowStudentReview,
+              submittedAt: merged.submittedAt || new Date().toISOString(),
+            };
+            const aIdx = attempts.findIndex((a) => a.id === rec.id);
+            if (aIdx >= 0) attempts[aIdx] = rec; else attempts.unshift(rec);
+            localStorage.setItem(LS.attempts, JSON.stringify(attempts));
+          }
+        }
+        render();
+      }
+    }
+
+    function getTopikPhaseInfo(room, remSec) {
+      if (!room) return null;
+      if (Number(room.durationMinutes) === 100) {
+        if (remSec > 3600) {
+          return {
+            label: '🎧 Phần 1: Nghe (듣기 · 40 phút)',
+            cls: 'bg-blue-100 text-blue-800 border-blue-200',
+          };
+        }
+        return {
+          label: '📖 Phần 2: Đọc (읽기 · 60 phút)',
+          cls: 'bg-purple-100 text-purple-800 border-purple-200',
+        };
+      }
+      if (Number(room.durationMinutes) === 40) {
+        return { label: '🎧 Chuẩn phần Nghe TOPIK I (40 phút)', cls: 'bg-blue-100 text-blue-800 border-blue-200' };
+      }
+      if (Number(room.durationMinutes) === 60) {
+        return { label: '📖 Chuẩn phần Đọc TOPIK I (60 phút)', cls: 'bg-purple-100 text-purple-800 border-purple-200' };
+      }
+      return null;
+    }
+
+    function renderQrIntoElement(containerEl, url, size) {
+      if (!containerEl || !url) return;
+      containerEl.innerHTML = '';
+      if (typeof window.QRCode === 'function') {
+        try {
+          new window.QRCode(containerEl, {
+            text: url,
+            width: size,
+            height: size,
+            colorDark: '#09132e',
+            colorLight: '#ffffff',
+            correctLevel: window.QRCode.CorrectLevel ? window.QRCode.CorrectLevel.M : 0,
+          });
+          return;
+        } catch (err) {
+          console.warn('[TCE QR] QRCode lib fallback:', err);
+        }
+      }
+      const img = document.createElement('img');
+      img.src = `https://api.qrserver.com/v1/create-qr-code/?size=${size}x${size}&margin=4&data=${encodeURIComponent(url)}`;
+      img.alt = 'QR vào phòng thi';
+      img.width = size;
+      img.height = size;
+      img.className = 'rounded-lg block';
+      containerEl.appendChild(img);
+    }
+
+    function saveStudentSession() {
+      try {
+        if (state.studentRoomCode && state.studentAttemptId) {
+          sessionStorage.setItem(STUDENT_SESS_KEY, JSON.stringify({
+            roomCode: state.studentRoomCode,
+            attemptId: state.studentAttemptId,
+            qIdx: state.studentQIdx,
+          }));
+        } else {
+          sessionStorage.removeItem(STUDENT_SESS_KEY);
+        }
+      } catch {}
+    }
 
     function esc(str) {
       return String(str ?? '')
@@ -336,21 +651,32 @@
     // =========================================================================
     const urlParams = new URLSearchParams(window.location.search);
     const initialRoomParam = (urlParams.get('room') || '').trim();
+    let restoredStuSess = null;
+    try {
+      const rawSess = sessionStorage.getItem(STUDENT_SESS_KEY);
+      if (rawSess) restoredStuSess = JSON.parse(rawSess);
+    } catch {}
 
     const state = {
-      mode: initialRoomParam ? 'student' : 'landing', // 'landing' | 'teacher' | 'student'
+      mode: initialRoomParam || restoredStuSess ? 'student' : 'landing', // 'landing' | 'teacher' | 'student'
       teacherTab: 'dashboard', // 'dashboard' | 'exams' | 'room' | 'review' | 'students' | 'settings'
+      teacherAuthed: sessionStorage.getItem(TEACHER_AUTH_KEY) === '1',
+      showTeacherLoginModal: false,
+      teacherPwdError: '',
+      showPwdPlain: false,
+      cloudStatus: 'offline', // 'offline' | 'connecting' | 'connected'
       examSearch: '',
       editingExam: null, // null when closed, object when modal open
       editingQIdx: 0,
       editingSectionFilter: 'all',
       builderFeedback: '',
 
-      // Room Control
+      // Room Control (Mặc định chuẩn thời gian thi TOPIK I: 100 phút = 40p Nghe + 60p Đọc)
       activeRoomCode: null,
+      showQrZoomModal: false,
       createExamId: '',
       createClassId: '',
-      createDuration: 20,
+      createDuration: 100,
       createAllowAudio: true,
 
       // Review Mode
@@ -377,12 +703,13 @@
 
       // Student Mobile Portal
       studentPortalTab: 'join', // 'join' | 'history'
-      studentRoomInput: initialRoomParam,
-      studentRoomCode: initialRoomParam || null,
+      studentRoomInput: initialRoomParam || (restoredStuSess ? restoredStuSess.roomCode : ''),
+      studentRoomCode: initialRoomParam || (restoredStuSess ? restoredStuSess.roomCode : null),
+      studentRoomLoading: !!(initialRoomParam || restoredStuSess),
       studentPickId: '',
       studentSearchText: '',
-      studentAttemptId: null,
-      studentQIdx: 0,
+      studentAttemptId: (!initialRoomParam && restoredStuSess) ? restoredStuSess.attemptId : (restoredStuSess && restoredStuSess.roomCode === initialRoomParam ? restoredStuSess.attemptId : null),
+      studentQIdx: restoredStuSess ? (restoredStuSess.qIdx || 0) : 0,
       studentShowGrid: false,
       studentReviewFilter: 'wrong',
       studentTabWarn: false,
@@ -559,6 +886,7 @@
       if (idx >= 0) pList[idx] = updatedP; else pList.push(updatedP);
       pMap[room.roomCode] = pList;
       writeStore(LS.participants, pMap);
+      publishStudentStateToCloud(room.roomCode, updatedP);
 
       const attempts = readStore(LS.attempts, []);
       const rec = {
@@ -591,8 +919,8 @@
                   <h1 class="text-lg font-extrabold sm:text-xl">Hệ thống Thi thử TOPIK I Trực tuyến</h1>
                 </div>
               </div>
-              <span class="hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${fbConfigured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-400/20 text-amber-200'}">
-                ${fbConfigured ? '☁️ Firebase Cloud' : '⚡ Sẵn sàng chạy thử đa tab'}
+              <span class="hidden sm:inline-flex items-center gap-1.5">
+                ${getCloudStatusBadge()}
               </span>
             </div>
           </header>
@@ -600,7 +928,7 @@
           <main class="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-5 py-10">
             <div class="mb-8 text-center">
               <span class="inline-flex items-center rounded-full bg-blue-100 px-4 py-1.5 text-xs font-extrabold text-blue-800">
-                🇰🇷 Chuẩn cấu trúc TOPIK I — Nghe 30 câu (100đ) + Đọc 40 câu (100đ)
+                🇰🇷 Chuẩn TOPIK I — 100 phút (40p Nghe · 30 câu + 60p Đọc · 40 câu)
               </span>
               <h2 class="mt-3 text-3xl font-extrabold text-slate-900 sm:text-4xl">Chọn vai trò để bắt đầu</h2>
               <p class="mt-2 text-sm text-slate-500">Học sinh thi trực tiếp trên điện thoại · Giáo viên soạn đề, coi thi realtime & chữa bài trên máy tính</p>
@@ -613,8 +941,8 @@
                   <h3 class="text-xl font-extrabold text-slate-900">Học sinh thi trên Điện thoại</h3>
                   <p class="mt-2 text-sm leading-relaxed text-slate-600">Nhập mã phòng thi 6 số (hoặc quét mã QR trên lớp), chọn tên mình để làm bài thi thử TOPIK I, xem kết quả chữa bài & tra cứu lịch sử điểm cá nhân.</p>
                   <ul class="mt-4 space-y-1.5 text-xs font-medium text-slate-500">
-                    <li>✅ Giao diện tối ưu cho màn hình điện thoại cảm ứng</li>
-                    <li>✅ Xem ngay câu làm sai, lời giải & ghi chú giáo viên</li>
+                    <li>✅ Quét QR vào thi ngay trên điện thoại 4G/Wi-Fi</li>
+                    <li>✅ Tự giữ bài khi mất mạng & xem ngay lời giải chỗ sai</li>
                   </ul>
                 </div>
                 <div class="mt-6 font-bold text-blue-600">Vào cổng học sinh →</div>
@@ -626,11 +954,11 @@
                   <h3 class="text-xl font-extrabold text-slate-900">Giáo viên quản lý trên Máy tính</h3>
                   <p class="mt-2 text-sm leading-relaxed text-slate-600">Tạo đề hoặc tải đề có sẵn (Excel, Word, PDF, Audio MP3), mở phòng thi kiểm soát realtime, chữa bài chiếu trên lớp & quản lý lịch sử điểm từng học sinh.</p>
                   <ul class="mt-4 space-y-1.5 text-xs font-medium text-slate-500">
-                    <li>✅ Giám sát tiến độ & cảnh báo rời màn hình từng học sinh</li>
-                    <li>✅ Phân tích câu sai nhiều nhất & xuất bảng điểm Excel</li>
+                    <li>🔒 Bảo vệ bằng mật khẩu giáo viên Thành Công Edu</li>
+                    <li>✅ Giám sát tiến độ, cảnh báo rời tab & xuất bảng điểm Excel</li>
                   </ul>
                 </div>
-                <div class="mt-6 font-bold text-tce-deep">Vào cổng giáo viên →</div>
+                <div class="mt-6 font-bold text-tce-deep">Đăng nhập cổng giáo viên →</div>
               </button>
             </div>
           </main>
@@ -638,6 +966,58 @@
           <footer class="border-t border-slate-200 bg-white py-4 text-center text-xs text-slate-400">
             © 2026 Công ty Thành Công Edu — Hệ thống Thi thử TOPIK I Trực tuyến
           </footer>
+        </div>
+        ${state.showTeacherLoginModal ? renderTeacherLoginModal() : ''}
+      `;
+    }
+
+    function renderTeacherLoginModal() {
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm">
+          <div class="w-full max-w-md space-y-4 rounded-3xl bg-white p-6 shadow-2xl">
+            <div class="flex items-center gap-3">
+              <img src="./logo.jpg" onerror="this.style.display='none'" alt="TCE" class="h-11 w-11 rounded-xl border bg-white object-contain p-1" />
+              <div>
+                <div class="text-xs font-bold uppercase text-blue-600">THÀNH CÔNG EDU</div>
+                <h3 class="text-lg font-extrabold text-slate-900">🔐 Xác thực Giáo viên</h3>
+              </div>
+            </div>
+            <p class="text-xs text-slate-500">Vui lòng nhập mật khẩu giáo viên để truy cập khu vực tạo đề, mở phòng thi và quản lý điểm học sinh.</p>
+            <div>
+              <label class="mb-1 block text-xs font-bold text-slate-600">Mật khẩu truy cập</label>
+              <div class="flex gap-2">
+                <input id="teacherPwdInput" type="${state.showPwdPlain ? 'text' : 'password'}" autocomplete="current-password" placeholder="Nhập mật khẩu giáo viên..." class="w-full rounded-xl border-2 border-slate-200 px-3.5 py-2.5 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
+                <button type="button" data-action="toggle-pwd-vis" class="shrink-0 rounded-xl border border-slate-200 px-3 text-xs font-bold text-slate-600 hover:bg-slate-50">${state.showPwdPlain ? '🙈 Ẩn' : '👁 Hiện'}</button>
+              </div>
+              ${state.teacherPwdError ? `<p class="mt-2 rounded-lg bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700">⚠ ${esc(state.teacherPwdError)}</p>` : ''}
+            </div>
+            <div class="flex justify-end gap-2 pt-1">
+              <button type="button" data-action="close-teacher-login" class="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50">Hủy</button>
+              <button type="button" data-action="submit-teacher-login" class="rounded-xl bg-tce-deep px-5 py-2 text-xs font-extrabold text-white shadow hover:bg-blue-900">Đăng nhập →</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderQrZoomModal(room) {
+      if (!room) return '';
+      const joinUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div class="w-full max-w-md rounded-3xl bg-white p-6 text-center shadow-2xl">
+            <div class="text-xs font-extrabold uppercase tracking-wider text-blue-600">THÀNH CÔNG EDU · PHÒNG THI TOPIK I</div>
+            <div class="mt-1 font-mono text-4xl font-extrabold tracking-widest text-tce-navy">${esc(room.roomCode)}</div>
+            <p class="mt-1 text-xs font-semibold text-slate-500">${esc(room.examTitle)}</p>
+            <div class="my-5 flex justify-center">
+              <div id="roomQrZoomBox" class="inline-block rounded-2xl border-4 border-blue-100 bg-white p-3 shadow-inner"></div>
+            </div>
+            <p class="text-xs text-slate-500">Học sinh mở Camera hoặc Zalo trên điện thoại quét mã QR trên để vào phòng thi ngay!</p>
+            <div class="mt-4 flex justify-center gap-2">
+              <button data-copy-url="${esc(joinUrl)}" class="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700">📋 Copy link</button>
+              <button data-action="close-qr-zoom" class="rounded-xl bg-tce-deep px-5 py-2 text-xs font-extrabold text-white">Đóng</button>
+            </div>
+          </div>
         </div>
       `;
     }
@@ -680,8 +1060,9 @@
               </nav>
             </div>
             <div class="space-y-2 border-t border-white/15 pt-4">
+              <div class="flex justify-center">${getCloudStatusBadge()}</div>
               <button data-action="enter-student" class="w-full rounded-xl bg-amber-400 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300">📱 Chuyển giao diện ĐT</button>
-              <button data-action="go-home" class="w-full rounded-xl bg-white/10 py-2 text-xs font-semibold text-blue-100 hover:bg-white/20">← Về trang chủ</button>
+              <button data-action="teacher-logout" class="w-full rounded-xl bg-white/10 py-2 text-xs font-semibold text-blue-100 hover:bg-white/20">🔒 Đăng xuất Giáo viên</button>
             </div>
           </aside>
 
@@ -700,6 +1081,7 @@
         ${state.showAddStuModal || state.editingStuId ? renderStudentModal(data) : ''}
         ${state.showBulkStuModal ? renderBulkAddStudentsModal(data) : ''}
         ${state.showBulkMoveModal ? renderBulkMoveStudentsModal(data) : ''}
+        ${state.showQrZoomModal && state.activeRoomCode ? renderQrZoomModal(data.rooms.find((r) => r.roomCode === state.activeRoomCode)) : ''}
         ${state.inspectAttemptId ? renderInspectAttemptModal(data) : ''}
       `;
     }
@@ -922,11 +1304,15 @@
       if (!room) {
         const selExId = state.createExamId || (data.exams[0] && data.exams[0].id) || '';
         const selClsId = state.createClassId || (data.classes[0] && data.classes[0].id) || '';
+        const endedRoomsCount = data.rooms.filter((r) => r.status === 'ended' || r.status === 'reviewing').length;
         return `
           <div class="space-y-6">
-            <div>
-              <h2 class="text-xl font-extrabold text-slate-900">Điều khiển Phòng thi trực tuyến (Máy tính Giáo viên)</h2>
-              <p class="text-sm text-slate-500">Học sinh quét QR hoặc nhập mã 6 số trên điện thoại — giáo viên kiểm soát thời gian, giám sát & thu bài realtime</p>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-xl font-extrabold text-slate-900">Điều khiển Phòng thi trực tuyến (Máy tính Giáo viên)</h2>
+                <p class="text-sm text-slate-500">Học sinh quét QR bằng điện thoại 4G/Wi-Fi kết nối trực tiếp tới máy tính giáo viên — chuẩn thời gian thi TOPIK I</p>
+              </div>
+              <div class="rounded-xl bg-tce-navy px-3 py-1.5">${getCloudStatusBadge()}</div>
             </div>
             <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div class="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-7">
@@ -941,38 +1327,65 @@
                   <div>
                     <label class="mb-1 block text-xs font-semibold text-slate-600">2. Chọn lớp dự thi</label>
                     <select id="crClass" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium">
-                      ${data.classes.map((c) => `<option value="${esc(c.id)}" ${c.id === selClsId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
-                      <option value="all">Tất cả học sinh trung tâm</option>
+                      ${data.classes.map((c) => {
+                        const cnt = data.students.filter((s) => s.classId === c.id).length;
+                        return `<option value="${esc(c.id)}" ${c.id === selClsId ? 'selected' : ''}>${esc(c.name)} (${cnt} HS)</option>`;
+                      }).join('')}
+                      <option value="all" ${selClsId === 'all' ? 'selected' : ''}>Tất cả học sinh trung tâm (${data.students.length} HS)</option>
                     </select>
                   </div>
                   <div>
-                    <label class="mb-1 block text-xs font-semibold text-slate-600">3. Thời gian (phút)</label>
-                    <input id="crDur" type="number" min="5" max="180" value="${state.createDuration}" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold" />
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">3. Thời gian chuẩn TOPIK I (phút)</label>
+                    <input id="crDur" type="number" min="5" max="180" value="${state.createDuration}" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-extrabold text-blue-800" />
+                  </div>
+                </div>
+                <div class="rounded-xl border border-blue-100 bg-blue-50/70 p-3">
+                  <div class="mb-2 text-[11px] font-extrabold text-blue-900">⏱ Chọn nhanh mốc thời gian chuẩn TOPIK I:</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${[
+                      [100, '🇰🇷 Chuẩn TOPIK I (100p = 40p Nghe + 60p Đọc)'],
+                      [40, '🎧 Chỉ Nghe (40p)'],
+                      [60, '📖 Chỉ Đọc (60p)'],
+                      [20, '⚡ Test nhanh (20p)'],
+                    ].map(([m, lb]) => `
+                      <button type="button" data-dur-preset="${m}" class="rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${Number(state.createDuration) === m ? 'border-blue-600 bg-blue-600 text-white shadow-sm' : 'border-blue-200 bg-white text-blue-800 hover:bg-blue-100'}">${lb}</button>
+                    `).join('')}
                   </div>
                 </div>
                 <label class="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 p-3 text-xs font-medium text-slate-700">
                   <input id="crAudio" type="checkbox" ${state.createAllowAudio ? 'checked' : ''} class="h-4 w-4" />
                   Cho phép học sinh tự phát âm thanh phần Nghe trên điện thoại
                 </label>
-                <button data-action="create-room" class="w-full rounded-xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow hover:bg-blue-700">+ Tạo phòng thi & Lấy Mã QR</button>
+                <button data-action="create-room" class="w-full rounded-xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow hover:bg-blue-700">+ Tạo phòng thi & Lấy Mã QR cho học sinh</button>
               </div>
 
-              <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-5">
-                <h3 class="mb-3 text-base font-extrabold text-slate-900">Phòng thi gần đây</h3>
+              <div class="flex max-h-[68vh] flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-5">
+                <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 class="text-base font-extrabold text-slate-900">Phòng thi đã tạo (${data.rooms.length})</h3>
+                  ${endedRoomsCount > 0 ? `<button data-action="delete-ended-rooms" class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100">🗑 Dọn phòng đã kết thúc (${endedRoomsCount})</button>` : ''}
+                </div>
                 ${data.rooms.length === 0 ? `<div class="rounded-xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400">Chưa mở phòng thi nào. Hãy tạo phòng mới bên trái!</div>` : `
-                  <div class="space-y-2">
-                    ${data.rooms.slice(0, 6).map((r) => `
-                      <div class="flex items-center justify-between rounded-xl border border-slate-200 p-3">
-                        <div class="min-w-0">
-                          <div class="font-mono text-sm font-extrabold text-blue-700">#${esc(r.roomCode)}</div>
-                          <div class="truncate text-xs font-semibold">${esc(r.examTitle)}</div>
+                  <div class="flex-1 space-y-2 overflow-y-auto pr-1">
+                    ${data.rooms.map((r) => {
+                      const pCnt = (data.participantsMap[r.roomCode] || []).length;
+                      return `
+                        <div class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 hover:border-blue-300">
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-2">
+                              <span class="font-mono text-sm font-extrabold text-blue-700">#${esc(r.roomCode)}</span>
+                              <span class="rounded-full px-2 py-0.5 text-[10px] font-bold ${r.status === 'running' ? 'bg-emerald-100 text-emerald-800' : r.status === 'waiting' ? 'bg-amber-100 text-amber-800' : r.status === 'paused' ? 'bg-orange-100 text-orange-800' : 'bg-slate-100 text-slate-600'}">${r.status === 'running' ? 'Đang thi' : r.status === 'waiting' ? 'Đang chờ' : r.status === 'paused' ? 'Tạm dừng' : 'Đã kết thúc'}</span>
+                            </div>
+                            <div class="truncate text-xs font-semibold text-slate-800">${esc(r.examTitle)}</div>
+                            <div class="text-[10px] text-slate-400">${esc(r.className)} · ${r.durationMinutes}p · ${pCnt} HS · ${fmtShortDate(r.createdAt)}</div>
+                          </div>
+                          <div class="flex shrink-0 items-center gap-1">
+                            <button data-select-room="${esc(r.roomCode)}" class="rounded-lg bg-blue-50 px-2.5 py-1.5 text-xs font-bold text-blue-700 hover:bg-blue-100">Vào</button>
+                            <button data-open-review="${esc(r.roomCode)}" class="rounded-lg bg-amber-50 px-2 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">Chữa</button>
+                            <button data-del-room="${esc(r.roomCode)}" title="Xóa phòng thi này" class="rounded-lg border border-rose-200 bg-white px-2 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50">🗑</button>
+                          </div>
                         </div>
-                        <div class="ml-2 flex gap-1.5">
-                          <button data-select-room="${esc(r.roomCode)}" class="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700">Điều khiển</button>
-                          <button data-open-review="${esc(r.roomCode)}" class="rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-800">Chữa bài</button>
-                        </div>
-                      </div>
-                    `).join('')}
+                      `;
+                    }).join('')}
                   </div>
                 `}
               </div>
@@ -983,41 +1396,51 @@
 
       const participants = (data.participantsMap[room.roomCode] || []).slice().sort((a, b) => a.studentCode.localeCompare(b.studentCode));
       const rem = getRemainingSeconds(room);
+      const phase = getTopikPhaseInfo(room, rem);
       const joinUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
       const submittedCount = participants.filter((p) => p.status === 'submitted' || p.status === 'force_submitted').length;
       const warnCount = participants.filter((p) => (p.tabLeaveCount || 0) > 0).length;
 
       return `
         <div class="space-y-5">
-          <div class="flex items-center justify-between">
-            <h2 class="text-xl font-extrabold text-slate-900">Phòng thi Realtime #${esc(room.roomCode)}</h2>
-            <button data-select-room="" class="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700">← Danh sách phòng</button>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-3">
+              <h2 class="text-xl font-extrabold text-slate-900">Phòng thi Realtime #${esc(room.roomCode)}</h2>
+              <div class="rounded-xl bg-tce-navy px-2.5 py-1">${getCloudStatusBadge()}</div>
+            </div>
+            <div class="flex gap-2">
+              <button data-action="resync-room" class="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-700 hover:bg-blue-100">🔄 Đồng bộ lại ĐT</button>
+              <button data-del-room="${esc(room.roomCode)}" class="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100">🗑 Xóa phòng</button>
+              <button data-select-room="" class="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700">← Danh sách phòng</button>
+            </div>
           </div>
 
           <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <div class="tce-gradient flex items-center justify-between gap-4 rounded-2xl p-5 text-white shadow-lg lg:col-span-5">
               <div class="min-w-0">
-                <div class="text-xs font-bold uppercase text-amber-300">MÃ PHÒNG HỌC SINH NHẬP TRÊN ĐT</div>
+                <div class="text-xs font-bold uppercase text-amber-300">QUÉT MÃ QR HOẶC NHẬP MÃ PHÒNG</div>
                 <div class="mt-1 font-mono text-4xl font-extrabold tracking-widest">${esc(room.roomCode)}</div>
                 <div class="mt-1 truncate text-xs text-blue-100">${esc(room.examTitle)}</div>
-                <div class="mt-3 flex flex-wrap gap-2">
+                <div class="mt-3 flex flex-wrap gap-1.5">
+                  <button data-action="open-qr-zoom" class="rounded-lg bg-white px-2.5 py-1.5 text-xs font-extrabold text-tce-deep shadow hover:bg-blue-50">🔍 Phóng to QR</button>
                   <button data-copy-url="${esc(joinUrl)}" class="rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-bold hover:bg-white/25">📋 Copy link</button>
-                  <a href="${esc(joinUrl)}" target="_blank" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300">📱 Mở tab thử ĐT</a>
+                  <a href="${esc(joinUrl)}" target="_blank" class="rounded-lg bg-amber-400 px-2.5 py-1.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300">📱 Tab thử ĐT</a>
                 </div>
               </div>
-              <canvas id="roomQrCanvas" class="h-28 w-28 shrink-0 rounded-xl bg-white p-1.5 shadow"></canvas>
+              <div id="roomQrBox" data-action="open-qr-zoom" title="Bấm để phóng to mã QR" class="flex h-32 w-32 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-xl bg-white p-1.5 shadow-md transition hover:scale-105"></div>
             </div>
 
             <div class="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <div class="text-xs font-semibold uppercase text-slate-400">Đồng hồ đồng bộ phòng thi</div>
+                  <div class="text-xs font-semibold uppercase text-slate-400">Đồng hồ đồng bộ chuẩn TOPIK I (${room.durationMinutes} phút)</div>
                   <div class="mt-1 flex items-center gap-3">
                     <span id="liveRoomTimer" class="font-mono text-4xl font-extrabold text-slate-900">${fmtSec(rem)}</span>
                     <span class="rounded-full px-3 py-1 text-xs font-bold ${room.status === 'running' ? 'bg-emerald-100 text-emerald-800' : room.status === 'waiting' ? 'bg-amber-100 text-amber-800' : room.status === 'paused' ? 'bg-orange-100 text-orange-800' : 'bg-slate-200 text-slate-800'}">
                       ${room.status === 'waiting' ? 'Đang chờ bắt đầu' : room.status === 'running' ? '● Đang làm bài' : room.status === 'paused' ? '⏸ Tạm dừng' : '✓ Đã kết thúc'}
                     </span>
                   </div>
+                  ${phase ? `<div id="liveRoomPhase" class="mt-1.5 inline-block rounded-lg border px-2.5 py-0.5 text-[11px] font-bold ${phase.cls}">${phase.label}</div>` : ''}
                 </div>
                 <div class="flex gap-2 text-center">
                   <div class="rounded-xl bg-blue-50 px-3 py-2"><div class="text-lg font-extrabold text-blue-700">${participants.length}</div><div class="text-[10px] font-bold text-blue-600">Đã vào</div></div>
@@ -1043,9 +1466,12 @@
           </div>
 
           <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-            <div class="border-b border-slate-200 px-5 py-3 text-sm font-bold text-slate-900">Học sinh đang kết nối (${participants.length})</div>
+            <div class="flex items-center justify-between border-b border-slate-200 px-5 py-3 text-sm font-bold text-slate-900">
+              <span>Học sinh đang kết nối (${participants.length})</span>
+              <span class="text-xs font-normal text-slate-400">Tự động nhận bài từ điện thoại học sinh qua Cloud Realtime</span>
+            </div>
             ${participants.length === 0 ? `
-              <div class="py-12 text-center text-sm text-slate-500">Đang chờ học sinh mở điện thoại (hoặc bấm <strong>"Mở tab thử ĐT"</strong> ở trên) và nhập mã <strong class="font-mono text-blue-700">${esc(room.roomCode)}</strong>...</div>
+              <div class="py-12 text-center text-sm text-slate-500">Học sinh quét mã QR trên điện thoại hoặc nhập mã <strong class="font-mono text-blue-700">${esc(room.roomCode)}</strong> để kết nối ngay...</div>
             ` : `
               <div class="overflow-x-auto">
                 <table class="w-full text-left text-xs">
@@ -1737,6 +2163,7 @@
         const q = exam.questions[state.studentQIdx] || exam.questions[0];
         const ansCount = Object.keys(me.answers || {}).length;
         const rem = getRemainingSeconds(room);
+        const phase = getTopikPhaseInfo(room, rem);
 
         return `
           <div class="mx-auto flex min-h-screen max-w-lg flex-col bg-slate-50 pb-20">
@@ -1744,14 +2171,18 @@
 
             <div class="tce-gradient sticky top-0 z-20 px-4 py-3 text-white shadow">
               <div class="flex items-center justify-between gap-2">
-                <span id="studentExamTimer" class="font-mono text-lg font-extrabold text-amber-300">${fmtSec(rem)}</span>
+                <div class="flex items-center gap-2">
+                  <span id="studentExamTimer" class="font-mono text-lg font-extrabold text-amber-300">${fmtSec(rem)}</span>
+                  <span class="h-2 w-2 rounded-full ${state.cloudStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-300 animate-pulse'}" title="Trạng thái đồng bộ"></span>
+                </div>
                 <span class="text-xs font-bold">${ansCount}/${exam.questions.length} câu</span>
                 <div class="flex gap-1.5">
                   <button data-action="toggle-grid" class="rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-bold">Phiếu câu</button>
                   <button data-action="student-submit" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950">Nộp bài</button>
                 </div>
               </div>
-              <div class="mt-2 h-1.5 rounded-full bg-white/20"><div class="h-1.5 rounded-full bg-amber-400" style="width:${Math.round((ansCount / exam.questions.length) * 100)}%"></div></div>
+              ${phase ? `<div id="studentExamPhase" class="mt-1 text-[10px] font-bold text-blue-100">${phase.label}</div>` : ''}
+              <div class="mt-1.5 h-1.5 rounded-full bg-white/20"><div class="h-1.5 rounded-full bg-amber-400" style="width:${Math.round((ansCount / exam.questions.length) * 100)}%"></div></div>
             </div>
 
             ${state.studentTabWarn ? `<div class="mx-4 mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">⚠ Cảnh báo: Hệ thống đã báo về máy tính giáo viên bạn vừa rời màn hình thi (${me.tabLeaveCount} lần).</div>` : ''}
@@ -1840,12 +2271,19 @@
           <div class="p-4 space-y-4">
             ${state.studentPortalTab === 'join' ? `
               <div class="rounded-2xl border bg-white p-5 shadow-sm">
-                <label class="mb-1.5 block text-xs font-bold uppercase text-slate-500">Bước 1 · Nhập Mã phòng thi (6 số)</label>
+                <div class="mb-2 flex items-center justify-between">
+                  <label class="block text-xs font-bold uppercase text-slate-500">Bước 1 · Nhập Mã phòng thi (6 số)</label>
+                  <div class="rounded-full bg-tce-navy px-2 py-0.5">${getCloudStatusBadge()}</div>
+                </div>
                 <div class="flex gap-2">
-                  <input id="stuRoomInput" value="${esc(state.studentRoomInput)}" placeholder="VD: 482910" class="w-full rounded-xl border-2 border-slate-200 px-4 py-3 font-mono text-xl font-extrabold tracking-widest" />
+                  <input id="stuRoomInput" inputmode="numeric" value="${esc(state.studentRoomInput)}" placeholder="VD: 482910" class="w-full rounded-xl border-2 border-slate-200 px-4 py-3 font-mono text-xl font-extrabold tracking-widest" />
                   <button data-action="find-room" class="shrink-0 rounded-xl bg-blue-600 px-5 text-sm font-bold text-white">Tìm</button>
                 </div>
-                ${state.studentRoomCode && !room ? `<p class="mt-2 text-xs font-bold text-rose-600">Không tìm thấy phòng #${esc(state.studentRoomCode)}. Hãy bảo giáo viên mở phòng trước!</p>` : ''}
+                ${state.studentRoomCode && !room ? (
+                  state.studentRoomLoading
+                    ? `<p class="mt-2.5 rounded-xl bg-blue-50 px-3 py-2 text-xs font-bold text-blue-700 animate-pulse">📡 Đang kết nối máy tính giáo viên tải phòng #${esc(state.studentRoomCode)}...</p>`
+                    : `<div class="mt-2.5 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">Không tìm thấy phòng #${esc(state.studentRoomCode)}. Hãy kiểm tra giáo viên đã mở phòng trên máy tính chưa rồi bấm <button data-action="find-room" class="underline">Thử kết nối lại</button>.</div>`
+                ) : ''}
               </div>
 
               ${room && exam ? `
@@ -1908,11 +2346,19 @@
       else if (state.mode === 'teacher') root.innerHTML = renderTeacherShell(data);
       else root.innerHTML = renderStudentPortal(data);
 
-      // Post-render QR code
-      const qrCanvas = document.getElementById('roomQrCanvas');
-      if (qrCanvas && state.activeRoomCode && window.QRCode) {
+      // Post-render QR code (cả ô nhỏ và modal phóng to chiếu lớp)
+      if (state.activeRoomCode) {
         const url = `${window.location.origin}${window.location.pathname}?room=${state.activeRoomCode}`;
-        QRCode.toCanvas(qrCanvas, url, { width: 112, margin: 1 }).catch(() => {});
+        const qrBox = document.getElementById('roomQrBox');
+        if (qrBox) renderQrIntoElement(qrBox, url, 114);
+        const qrZoom = document.getElementById('roomQrZoomBox');
+        if (qrZoom) renderQrIntoElement(qrZoom, url, 260);
+      }
+
+      // Focus teacher password input when login modal opens
+      if (state.showTeacherLoginModal) {
+        const pwdEl = document.getElementById('teacherPwdInput');
+        if (pwdEl) setTimeout(() => pwdEl.focus(), 30);
       }
 
       // Post-render Charts
@@ -2046,6 +2492,9 @@
       bind('revSessionSel', 'change', (e) => { state.reviewRoomCode = e.target.value; state.reviewQNum = null; render(); });
       bind('revOnlyWrongChk', 'change', (e) => { state.reviewOnlyWrong = e.target.checked; render(); });
       bind('stuRoomInput', 'input', (e) => { state.studentRoomInput = e.target.value; });
+      bind('stuRoomInput', 'keydown', (e) => { if (e.key === 'Enter') { const b = document.querySelector('[data-action="find-room"]'); if (b) b.click(); } });
+      bind('teacherPwdInput', 'keydown', (e) => { if (e.key === 'Enter') { const b = document.querySelector('[data-action="submit-teacher-login"]'); if (b) b.click(); } });
+      bind('crDur', 'input', (e) => { state.createDuration = Number(e.target.value) || 100; });
       bind('stuFindName', 'input', (e) => { state.studentSearchText = e.target.value; render(); });
       bind('stuHistCode', 'input', (e) => { state.studentHistoryCode = e.target.value; });
       bind('qSec', 'change', () => { syncEditingQuestionFromDom(); render(); });
@@ -2139,14 +2588,54 @@
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
 
-      if (d.action === 'enter-teacher') { state.mode = 'teacher'; render(); return; }
-      if (d.action === 'enter-student') { state.mode = 'student'; render(); return; }
-      if (d.action === 'go-home') { state.mode = 'landing'; state.studentAttemptId = null; render(); return; }
+      if (d.action === 'enter-teacher') {
+        if (state.teacherAuthed) {
+          state.mode = 'teacher';
+          ensureCloudConnected();
+        } else {
+          state.showTeacherLoginModal = true;
+          state.teacherPwdError = '';
+        }
+        render(); return;
+      }
+      if (d.action === 'close-teacher-login') {
+        state.showTeacherLoginModal = false; state.teacherPwdError = ''; render(); return;
+      }
+      if (d.action === 'toggle-pwd-vis') {
+        const curVal = (document.getElementById('teacherPwdInput') || {}).value || '';
+        state.showPwdPlain = !state.showPwdPlain;
+        render();
+        const el = document.getElementById('teacherPwdInput');
+        if (el) el.value = curVal;
+        return;
+      }
+      if (d.action === 'submit-teacher-login') {
+        const entered = ((document.getElementById('teacherPwdInput') || {}).value || '').trim();
+        if (entered === TEACHER_PASSWORD) {
+          state.teacherAuthed = true;
+          state.showTeacherLoginModal = false;
+          state.teacherPwdError = '';
+          state.mode = 'teacher';
+          try { sessionStorage.setItem(TEACHER_AUTH_KEY, '1'); } catch {}
+          ensureCloudConnected();
+        } else {
+          state.teacherPwdError = 'Mật khẩu giáo viên không chính xác! Vui lòng thử lại.';
+        }
+        render(); return;
+      }
+      if (d.action === 'teacher-logout') {
+        state.teacherAuthed = false;
+        state.mode = 'landing';
+        try { sessionStorage.removeItem(TEACHER_AUTH_KEY); } catch {}
+        render(); return;
+      }
+      if (d.action === 'enter-student') { state.mode = 'student'; ensureCloudConnected(); render(); return; }
+      if (d.action === 'go-home') { state.mode = 'landing'; state.studentAttemptId = null; saveStudentSession(); render(); return; }
       if (d.teacherTab) { state.teacherTab = d.teacherTab; render(); return; }
 
       // Exam Bank & Builder
@@ -2218,10 +2707,49 @@
       }
 
       // Live Room Control
+      if (d.durPreset) {
+        state.createDuration = Number(d.durPreset) || 100;
+        const exSel = document.getElementById('crExam'); if (exSel) state.createExamId = exSel.value;
+        const clSel = document.getElementById('crClass'); if (clSel) state.createClassId = clSel.value;
+        render(); return;
+      }
+      if (d.action === 'open-qr-zoom') { state.showQrZoomModal = true; render(); return; }
+      if (d.action === 'close-qr-zoom') { state.showQrZoomModal = false; render(); return; }
+      if (d.action === 'resync-room') {
+        if (state.activeRoomCode) {
+          ensureCloudConnected();
+          subscribeTeacherToRoom(state.activeRoomCode);
+          publishRoomStateToCloud(state.activeRoomCode);
+          btn.textContent = '✓ Đã gửi đồng bộ!';
+        }
+        return;
+      }
+      if (d.delRoom) {
+        const target = data.rooms.find((r) => r.roomCode === d.delRoom);
+        if (!target || !confirm(`Xóa phòng thi #${target.roomCode} (${target.examTitle})? (Lịch sử điểm đã nộp của học sinh vẫn được giữ nguyên)`)) return;
+        writeStore(LS.rooms, data.rooms.filter((r) => r.roomCode !== d.delRoom));
+        const pMap = data.participantsMap;
+        delete pMap[d.delRoom];
+        writeStore(LS.participants, pMap);
+        clearRoomFromCloud(d.delRoom);
+        if (state.activeRoomCode === d.delRoom) { state.activeRoomCode = null; state.showQrZoomModal = false; }
+        render(); return;
+      }
+      if (d.action === 'delete-ended-rooms') {
+        const ended = data.rooms.filter((r) => r.status === 'ended' || r.status === 'reviewing');
+        if (!ended.length || !confirm(`Xóa toàn bộ ${ended.length} phòng thi đã kết thúc để danh sách gọn hơn? (Lịch sử điểm học sinh vẫn được giữ lại)`)) return;
+        const endedSet = new Set(ended.map((r) => r.roomCode));
+        writeStore(LS.rooms, data.rooms.filter((r) => !endedSet.has(r.roomCode)));
+        const pMap = data.participantsMap;
+        ended.forEach((r) => { delete pMap[r.roomCode]; clearRoomFromCloud(r.roomCode); });
+        writeStore(LS.participants, pMap);
+        if (endedSet.has(state.activeRoomCode)) state.activeRoomCode = null;
+        render(); return;
+      }
       if (d.action === 'create-room') {
         const exId = document.getElementById('crExam').value;
         const clsId = document.getElementById('crClass').value;
-        const dur = Math.max(5, Number(document.getElementById('crDur').value) || 20);
+        const dur = Math.max(5, Number(document.getElementById('crDur').value) || 100);
         const allowAudio = document.getElementById('crAudio').checked;
         const ex = data.exams.find((x) => x.id === exId);
         const cls = data.classes.find((c) => c.id === clsId);
@@ -2238,9 +2766,19 @@
         rooms.unshift(room);
         writeStore(LS.rooms, rooms);
         state.activeRoomCode = code;
+        subscribeTeacherToRoom(code);
+        publishRoomStateToCloud(code);
         render(); return;
       }
-      if (d.selectRoom !== undefined) { state.activeRoomCode = d.selectRoom || null; render(); return; }
+      if (d.selectRoom !== undefined) {
+        state.activeRoomCode = d.selectRoom || null;
+        state.showQrZoomModal = false;
+        if (state.activeRoomCode) {
+          subscribeTeacherToRoom(state.activeRoomCode);
+          publishRoomStateToCloud(state.activeRoomCode);
+        }
+        render(); return;
+      }
       if (d.openReview) { state.reviewRoomCode = d.openReview; state.teacherTab = 'review'; render(); return; }
       if (d.copyUrl) { navigator.clipboard && navigator.clipboard.writeText(d.copyUrl); btn.textContent = '✓ Đã copy!'; return; }
       if (d.roomCmd) {
@@ -2259,6 +2797,7 @@
           room.status = 'ended'; room.timerStartedAt = null;
         }
         writeStore(LS.rooms, rooms);
+        publishRoomStateToCloud(room.roomCode);
         render(); return;
       }
 
@@ -2277,7 +2816,7 @@
         const note = (document.getElementById('revTeacherNote') || {}).value || '';
         const rooms = data.rooms;
         const room = rooms.find((r) => r.roomCode === state.reviewRoomCode);
-        if (room) { room.teacherNotes = { ...(room.teacherNotes || {}), [qn]: note }; writeStore(LS.rooms, rooms); }
+        if (room) { room.teacherNotes = { ...(room.teacherNotes || {}), [qn]: note }; writeStore(LS.rooms, rooms); publishRoomStateToCloud(room.roomCode); }
         const atts = data.attempts;
         atts.forEach((a) => { if (a.roomCode === state.reviewRoomCode) a.teacherNotesSnapshot = { ...(a.teacherNotesSnapshot || {}), [qn]: note }; });
         writeStore(LS.attempts, atts);
@@ -2290,6 +2829,7 @@
           room.status = 'reviewing'; room.allowStudentReview = true;
           room.activeReviewQuestion = Number(d.syncPhoneQ);
           writeStore(LS.rooms, rooms);
+          publishRoomStateToCloud(room.roomCode);
           render();
         }
         return;
@@ -2303,6 +2843,7 @@
           const pMap = data.participantsMap;
           const p = (pMap[att.roomCode] || []).find((x) => x.attemptId === att.id);
           if (p) { p.teacherFeedback = fb; writeStore(LS.participants, pMap); }
+          publishRoomStateToCloud(att.roomCode);
           btn.textContent = '✓ Đã gửi nhận xét!';
         }
         return;
@@ -2486,7 +3027,23 @@
 
       // Student Portal
       if (d.stuTab) { state.studentPortalTab = d.stuTab; render(); return; }
-      if (d.action === 'find-room') { state.studentRoomCode = state.studentRoomInput.trim(); render(); return; }
+      if (d.action === 'find-room') {
+        const code = state.studentRoomInput.trim();
+        if (!code) return;
+        state.studentRoomCode = code;
+        const alreadyLocal = data.rooms.some((r) => r.roomCode === code);
+        state.studentRoomLoading = !alreadyLocal;
+        subscribeStudentToRoom(code);
+        if (!alreadyLocal) {
+          setTimeout(() => {
+            if (state.studentRoomLoading && state.studentRoomCode === code) {
+              state.studentRoomLoading = false;
+              render();
+            }
+          }, 5000);
+        }
+        render(); return;
+      }
       if (d.stuChoose) { state.studentPickId = d.stuChoose; render(); return; }
       if (d.action === 'join-room-now') {
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
@@ -2496,19 +3053,30 @@
         const aid = `${room.roomCode}_${stu.id}`;
         const pMap = data.participantsMap;
         const list = pMap[room.roomCode] || [];
-        if (!list.some((p) => p.attemptId === aid)) {
-          list.push({
+        let me = list.find((p) => p.attemptId === aid);
+        if (!me) {
+          me = {
             attemptId: aid, roomCode: room.roomCode, studentId: stu.id,
             studentCode: stu.studentCode, studentName: stu.fullName, className: stu.className,
             status: 'joined', currentQuestion: 1, answeredCount: 0,
             totalQuestions: exam.questions.length, answers: {}, tabLeaveCount: 0,
-          });
+          };
+          list.push(me);
           pMap[room.roomCode] = list;
           writeStore(LS.participants, pMap);
         }
-        state.studentAttemptId = aid; state.studentQIdx = 0; render(); return;
+        state.studentAttemptId = aid; state.studentQIdx = 0;
+        saveStudentSession();
+        subscribeStudentToRoom(room.roomCode);
+        publishStudentStateToCloud(room.roomCode, me);
+        render(); return;
       }
-      if (d.action === 'leave-room') { state.studentAttemptId = null; state.studentRoomCode = null; state.studentRoomInput = ''; render(); return; }
+      if (d.action === 'leave-room') {
+        state.studentAttemptId = null; state.studentRoomCode = null; state.studentRoomInput = '';
+        state.studentRoomLoading = false;
+        saveStudentSession();
+        render(); return;
+      }
       if (d.pickOpt !== undefined) {
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
         if (!room || room.status !== 'running') return;
@@ -2520,6 +3088,7 @@
         me.currentQuestion = Number(d.qNum);
         me.status = 'in_progress';
         writeStore(LS.participants, pMap);
+        publishStudentStateToCloud(room.roomCode, me);
         render(); return;
       }
       if (d.stuNav) {
@@ -2527,12 +3096,17 @@
         const exam = room && data.exams.find((e) => e.id === room.examId);
         if (!exam) return;
         state.studentQIdx = Math.max(0, Math.min(exam.questions.length - 1, state.studentQIdx + Number(d.stuNav)));
+        saveStudentSession();
         const pMap = data.participantsMap;
         const me = (pMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
-        if (me) { me.currentQuestion = exam.questions[state.studentQIdx].number; writeStore(LS.participants, pMap); }
+        if (me) {
+          me.currentQuestion = exam.questions[state.studentQIdx].number;
+          writeStore(LS.participants, pMap);
+          publishStudentStateToCloud(room.roomCode, me);
+        }
         render(); return;
       }
-      if (d.stuJump !== undefined) { state.studentQIdx = Number(d.stuJump); state.studentShowGrid = false; render(); return; }
+      if (d.stuJump !== undefined) { state.studentQIdx = Number(d.stuJump); state.studentShowGrid = false; saveStudentSession(); render(); return; }
       if (d.action === 'toggle-grid') { state.studentShowGrid = !state.studentShowGrid; render(); return; }
       if (d.action === 'student-submit') {
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
@@ -2549,13 +3123,24 @@
     });
 
     // =========================================================================
-    // REALTIME SYNC + TIMER + ANTI-CHEAT VISIBILITY DETECTOR
+    // REALTIME SYNC + TIMER + ANTI-CHEAT VISIBILITY + AUTO-RECONNECT
     // =========================================================================
     if (syncChannel) syncChannel.addEventListener('message', () => render());
     window.addEventListener('storage', (ev) => { if (ev.key && ev.key.startsWith(LS_PREFIX)) render(); });
+    window.addEventListener('online', () => {
+      ensureCloudConnected();
+      if (state.mode === 'teacher' && state.activeRoomCode) publishRoomStateToCloud(state.activeRoomCode);
+      if (state.mode === 'student' && state.studentRoomCode) subscribeStudentToRoom(state.studentRoomCode);
+    });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden || state.mode !== 'student' || !state.studentRoomCode || !state.studentAttemptId) return;
+      if (!document.hidden) {
+        // Khi học sinh/giáo viên mở lại màn hình điện thoại sau khi khóa, tự đồng bộ lại ngay
+        ensureCloudConnected();
+        if (state.mode === 'student' && state.studentRoomCode) subscribeStudentToRoom(state.studentRoomCode);
+        return;
+      }
+      if (state.mode !== 'student' || !state.studentRoomCode || !state.studentAttemptId) return;
       const data = getData();
       const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
       if (!room || room.status !== 'running') return;
@@ -2565,6 +3150,7 @@
         me.tabLeaveCount = (me.tabLeaveCount || 0) + 1;
         state.studentTabWarn = true;
         writeStore(LS.participants, pMap);
+        publishStudentStateToCloud(room.roomCode, me);
       }
     });
 
@@ -2573,7 +3159,13 @@
       const tEl = document.getElementById('liveRoomTimer');
       if (tEl && state.activeRoomCode) {
         const r = data.rooms.find((x) => x.roomCode === state.activeRoomCode);
-        if (r) tEl.textContent = fmtSec(getRemainingSeconds(r));
+        if (r) {
+          const rem = getRemainingSeconds(r);
+          tEl.textContent = fmtSec(rem);
+          const pEl = document.getElementById('liveRoomPhase');
+          const phase = getTopikPhaseInfo(r, rem);
+          if (pEl && phase) pEl.textContent = phase.label;
+        }
       }
       const sEl = document.getElementById('studentExamTimer');
       if (sEl && state.studentRoomCode && state.studentAttemptId) {
@@ -2581,6 +3173,9 @@
         if (r && r.status === 'running') {
           const rem = getRemainingSeconds(r);
           sEl.textContent = fmtSec(rem);
+          const spEl = document.getElementById('studentExamPhase');
+          const phase = getTopikPhaseInfo(r, rem);
+          if (spEl && phase) spEl.textContent = phase.label;
           if (rem <= 0) {
             const ex = data.exams.find((e) => e.id === r.examId);
             const me = (data.participantsMap[r.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
@@ -2594,6 +3189,20 @@
     }, 1000);
 
     seedIfNeeded(false);
+    ensureCloudConnected();
+    if (state.mode === 'student' && state.studentRoomCode) {
+      const localFound = getData().rooms.some((r) => r.roomCode === state.studentRoomCode);
+      state.studentRoomLoading = !localFound;
+      subscribeStudentToRoom(state.studentRoomCode);
+      if (!localFound) {
+        setTimeout(() => {
+          if (state.studentRoomLoading) {
+            state.studentRoomLoading = false;
+            render();
+          }
+        }, 5500);
+      }
+    }
     render();
   })();
   </script>
