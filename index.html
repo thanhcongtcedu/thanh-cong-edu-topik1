@@ -1,0 +1,2239 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#09132e" />
+  <title>Thành Công Edu — Hệ thống Thi thử TOPIK I Trực tuyến</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Noto+Sans+KR:wght@400;500;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Be Vietnam Pro"', '"Noto Sans KR"', 'system-ui', 'sans-serif'],
+            kr: ['"Noto Sans KR"', '"Be Vietnam Pro"', 'sans-serif'],
+          },
+          colors: {
+            tce: { navy: '#09132e', deep: '#152861', blue: '#1d4ed8', gold: '#f59e0b' },
+          },
+        },
+      },
+    };
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: 'Be Vietnam Pro', 'Noto Sans KR', system-ui, sans-serif; }
+    body { font-variant-numeric: tabular-nums; background: #f4f6fb; color: #0f172a; margin: 0; }
+    .font-kr { font-family: 'Noto Sans KR', 'Be Vietnam Pro', sans-serif; }
+    .tce-gradient { background: linear-gradient(125deg, #09132e 0%, #152861 52%, #1d4ed8 100%); }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #f1f5f9; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+  </style>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+  <div id="app"></div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    // =========================================================================
+    // CONSTANTS & SAMPLE DATA (THÀNH CÔNG EDU — TOPIK I)
+    // =========================================================================
+    const OPT_SYM = ['①', '②', '③', '④'];
+    const LS_PREFIX = 'tce_topik1_web_v1_';
+    const LS = {
+      init: LS_PREFIX + 'init',
+      exams: LS_PREFIX + 'exams',
+      classes: LS_PREFIX + 'classes',
+      students: LS_PREFIX + 'students',
+      rooms: LS_PREFIX + 'rooms',
+      participants: LS_PREFIX + 'participants',
+      attempts: LS_PREFIX + 'attempts',
+      fbConfig: 'tce_topik1_firebase_config',
+    };
+
+    const syncChannel = typeof BroadcastChannel !== 'undefined'
+      ? new BroadcastChannel('tce_topik1_web_sync')
+      : null;
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function genId(prefix) {
+      return (prefix || 'id') + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    }
+
+    function fmtSec(total) {
+      const s = Math.max(0, Math.floor(total || 0));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const sec = s % 60;
+      const p = (n) => String(n).padStart(2, '0');
+      return h > 0 ? `${p(h)}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+    }
+
+    function fmtDate(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return d.toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function fmtShortDate(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      return isNaN(d.getTime()) ? iso : d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
+    }
+
+    function classifyTopik(score200) {
+      if (score200 >= 140) return 'Cấp 2';
+      if (score200 >= 80) return 'Cấp 1';
+      return 'Chưa đạt';
+    }
+
+    function levelBadgeHtml(level) {
+      const cls = level === 'Cấp 2'
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+        : level === 'Cấp 1'
+        ? 'bg-blue-100 text-blue-800 border-blue-200'
+        : 'bg-rose-100 text-rose-800 border-rose-200';
+      return `<span class="inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-bold ${cls}">${esc(level || 'Chưa đạt')}</span>`;
+    }
+
+    function gradeExam(exam, answers) {
+      let lScore = 0, rScore = 0, lMax = 0, rMax = 0, lOk = 0, lTot = 0, rOk = 0, rTot = 0;
+      for (const q of exam.questions) {
+        const pts = Number(q.points) || 0;
+        const picked = answers[q.number];
+        const ok = picked !== undefined && Number(picked) === Number(q.correctOption);
+        if (q.section === 'listening') {
+          lTot++; lMax += pts;
+          if (ok) { lOk++; lScore += pts; }
+        } else {
+          rTot++; rMax += pts;
+          if (ok) { rOk++; rScore += pts; }
+        }
+      }
+      const totalScore = lScore + rScore;
+      const totalMax = lMax + rMax;
+      const scaled = totalMax > 0 ? Math.round((totalScore / totalMax) * 200) : 0;
+      return {
+        listeningScore: lScore, readingScore: rScore, totalScore,
+        listeningMax: lMax, readingMax: rMax, totalMax,
+        correctListening: lOk, totalListening: lTot,
+        correctReading: rOk, totalReading: rTot,
+        topikLevel: classifyTopik(scaled),
+      };
+    }
+
+    function speakKorean(text) {
+      if (!('speechSynthesis' in window) || !text) return;
+      window.speechSynthesis.cancel();
+      const cleaned = text.replace(/^(여자|남자)\s*:\s*/gm, '');
+      const u = new SpeechSynthesisUtterance(cleaned);
+      u.lang = 'ko-KR';
+      u.rate = 0.92;
+      window.speechSynthesis.speak(u);
+    }
+
+    // IndexedDB for large MP3 / PDF files
+    function openMediaDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open('tce_topik1_media_v1', 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains('files')) req.result.createObjectStore('files');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveMediaFile(file) {
+      if (file.type.startsWith('image/') && file.size <= 1200000) {
+        return new Promise((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(r.result);
+          r.onerror = () => rej(r.error);
+          r.readAsDataURL(file);
+        });
+      }
+      const id = genId('media');
+      const db = await openMediaDb();
+      return new Promise((res, rej) => {
+        const tx = db.transaction('files', 'readwrite');
+        tx.objectStore('files').put(file, id);
+        tx.oncomplete = () => res('idb://' + id);
+        tx.onerror = () => rej(tx.error);
+      });
+    }
+
+    const blobUrlCache = {};
+    async function resolveMedia(url) {
+      if (!url) return '';
+      if (!url.startsWith('idb://')) return url;
+      if (blobUrlCache[url]) return blobUrlCache[url];
+      try {
+        const id = url.slice(6);
+        const db = await openMediaDb();
+        const blob = await new Promise((res, rej) => {
+          const tx = db.transaction('files', 'readonly');
+          const req = tx.objectStore('files').get(id);
+          req.onsuccess = () => res(req.result);
+          req.onerror = () => rej(req.error);
+        });
+        if (!blob) return '';
+        const objUrl = URL.createObjectURL(blob);
+        blobUrlCache[url] = objUrl;
+        return objUrl;
+      } catch {
+        return '';
+      }
+    }
+
+    // Sample TOPIK I Mini (16 questions) + Full (70 questions)
+    const SAMPLE_MINI_Q = [
+      { number: 1, section: 'listening', groupInstruction: '[1~2] 다음을 듣고 물음에 맞는 대답을 고르십시오.', listeningScript: '여자: 오늘 날씨가 어때요?', prompt: '여자의 질문에 알맞은 대답을 고르십시오.', options: ['네, 오늘이 수요일이에요.', '아주 맑고 따뜻해요.', '저는 한국어를 공부해요.', '내일 학교에 가요.'], correctOption: 1, points: 16, explanation: 'Hỏi "오늘 날씨가 어때요?" (Thời tiết hôm nay thế nào?) → Đáp án ② "아주 맑고 따뜻해요" (Rất quang đãng và ấm áp).', audioStartSec: 0, audioEndSec: 12 },
+      { number: 2, section: 'listening', groupInstruction: '[1~2] 다음을 듣고 물음에 맞는 대답을 고르십시오.', listeningScript: '남자: 주말에 보통 뭐 해요?', prompt: '남자의 질문에 알맞은 대답을 고르십시오.', options: ['집에서 영화를 봐요.', '도서관이 학교 앞에 있어요.', '지금 세 시 반이에요.', '사과가 아주 맛있어요.'], correctOption: 0, points: 16, explanation: 'Hỏi "주말에 보통 뭐 해요?" (Cuối tuần thường làm gì?) → Đáp án ① "집에서 영화를 봐요" (Xem phim ở nhà).', audioStartSec: 13, audioEndSec: 25 },
+      { number: 3, section: 'listening', groupInstruction: '[3~4] 다음을 듣고 이어지는 말을 고르십시오.', listeningScript: '여자: 수미 씨, 먼저 갈게요. 내일 봐요.', prompt: '여자의 말에 이어질 알맞은 말을 고르십시오.', options: ['네, 잘 먹었습니다.', '네, 안녕히 가세요.', '네, 처음 뵙겠습니다.', '아니요, 괜찮아요.'], correctOption: 1, points: 17, explanation: 'Khi bạn chào về trước ("먼저 갈게요"), người ở lại đáp "안녕히 가세요" (Về bình an nhé).', audioStartSec: 26, audioEndSec: 38 },
+      { number: 4, section: 'listening', groupInstruction: '[3~4] 여기는 어디입니까?', listeningScript: '남자: 어서 오세요. 몇 분이세요?\n여자: 두 명이에요. 비빔밥 하나하고 불고기 하나 주세요.', prompt: '여기가 어디입니까? 알맞은 장소를 고르십시오.', options: ['우체국', '병원', '식당', '서점'], correctOption: 2, points: 17, explanation: 'Từ khóa "몇 분이세요?" (Mấy người?), "비빔밥" (cơm trộn), "불고기" (thịt nướng) → Nhà hàng (식당).', audioStartSec: 39, audioEndSec: 54 },
+      { number: 5, section: 'listening', groupInstruction: '[5~6] 다음 대화를 듣고 여자가 이어서 할 행동을 고르십시오.', listeningScript: '남자: 민지 씨, 밖에 비가 많이 와요. 우산 있어요?\n여자: 아니요, 없어요. 잠깐만요, 편의점에서 우산을 사 올게요.', prompt: '여자가 지금 무엇을 하려고 합니까?', options: ['집으로 바로 간다.', '편의점에서 우산을 산다.', '남자에게 우산을 빌려준다.', '카페에서 커피를 마신다.'], correctOption: 1, points: 17, explanation: 'Người nữ nói "편의점에서 우산을 사 올게요" (Sẽ đi mua ô ở cửa hàng tiện lợi rồi quay lại). Chọn ②.', audioStartSec: 55, audioEndSec: 72 },
+      { number: 6, section: 'listening', groupInstruction: '[5~6] 다음을 듣고 대화의 내용과 같은 것을 고르십시오.', listeningScript: '남자: 수진 씨, 이번 토요일에 시간이 있어요? 같이 등산 갈래요?\n여자: 미안해요. 토요일에는 친구 결혼식이 있어요. 일요일은 괜찮아요.', prompt: '들은 내용과 같은 것을 고르십시오.', options: ['여자는 토요일에 등산을 갈 것이다.', '남자는 일요일에 결혼식에 간다.', '여자는 토요일에 친구 결혼식이 있다.', '두 사람은 금요일에 만날 것이다.'], correctOption: 2, points: 17, explanation: 'Người nữ nói "토요일에는 친구 결혼식이 있어요" (Thứ 7 có đám cưới bạn). Chọn ③.', audioStartSec: 73, audioEndSec: 92 },
+      { number: 7, section: 'reading', groupInstruction: '[7~8] 무엇에 대한 이야기입니까?', passage: '저는 배가 고플 때 사과를 먹습니다. 바나나도 좋아합니다.', prompt: '무엇에 대한 이야기입니까?', options: ['과일', '계절', '운동', '직업'], correctOption: 0, points: 10, explanation: '사과 (táo) và 바나나 (chuối) đều thuộc chủ đề trái cây (과일).' },
+      { number: 8, section: 'reading', groupInstruction: '[7~8] 무엇에 대한 이야기입니까?', passage: '월요일부터 금요일까지 회사에 갑니다. 토요일과 일요일에는 쉽니다.', prompt: '무엇에 대한 이야기입니까?', options: ['가족', '요일', '날씨', '음식'], correctOption: 1, points: 10, explanation: '월요일, 금요일, 토요일, 일요일 là các thứ trong tuần (요일).' },
+      { number: 9, section: 'reading', groupInstruction: '[9~11] ( )에 들어갈 가장 알맞은 것을 고르십시오.', passage: '도서관이 아주 (     ). 그래서 책을 읽기 좋습니다.', prompt: '빈칸에 알맞은 말을 고르십시오.', options: ['조용합니다', '맵습니다', '비쌉니다', '무겁습니다'], correctOption: 0, points: 10, explanation: 'Thư viện rất yên tĩnh (조용합니다) nên thích hợp đọc sách.' },
+      { number: 10, section: 'reading', groupInstruction: '[9~11] ( )에 들어갈 가장 알맞은 것을 고르십시오.', passage: '동생은 키가 큽니다. (     ) 저는 키가 작습니다.', prompt: '빈칸에 알맞은 접속사를 고르십시오.', options: ['그래서', '그리고', '하지만', '그러면'], correctOption: 2, points: 10, explanation: 'Hai vế đối lập (Em cao <> Tôi thấp) → dùng liên từ "하지만" (Tuy nhiên / Nhưng).' },
+      { number: 11, section: 'reading', groupInstruction: '[9~11] ( )에 들어갈 가장 알맞은 것을 고르십시오.', passage: '어제 밤에 늦게 잤습니다. 그래서 오늘 아침에 조금 (     ).', prompt: '빈칸에 알맞은 말을 고르십시오.', options: ['피곤합니다', '재미있습니다', '깨끗합니다', '친절합니다'], correctOption: 0, points: 10, explanation: 'Tối qua ngủ muộn → sáng nay mệt mỏi (피곤합니다).' },
+      { number: 12, section: 'reading', groupInstruction: '[12~14] 다음을 읽고 맞지 않는 것을 고르십시오.', passage: '[한국어 말하기 대회 안내]\n• 날짜: 5월 20일 토요일 오후 2시\n• 장소: 성공교육원 대강당 3층\n• 신청 마감: 5월 15일까지', prompt: '안내문의 내용과 다른 것은 무엇입니까?', options: ['대회는 토요일 오후에 열립니다.', '성공교육원 3층에서 합니다.', '5월 15일까지 신청해야 합니다.', '대회는 일요일 오전에 시작합니다.'], correctOption: 3, points: 10, explanation: 'Thông báo ghi Thứ 7, 2 giờ chiều (토요일 오후 2시) → đáp án ④ "일요일 오전" (Sáng Chủ nhật) là SAI.' },
+      { number: 13, section: 'reading', groupInstruction: '[12~14] 다음을 읽고 내용과 같은 것을 고르십시오.', passage: '저는 한국 음식을 배우고 싶어서 지난주부터 요리 학원에 다닙니다. 매주 화요일과 목요일 저녁에 수업이 있습니다. 어제는 처음으로 김치찌개를 만들었는데 정말 맛있었습니다.', prompt: '이 글의 내용과 같은 것을 고르십시오.', options: ['글쓴이는 매일 요리 학원에 갑니다.', '요리 수업은 아침에 있습니다.', '글쓴이는 어제 김치찌개를 만들었습니다.', '글쓴이는 다음 주부터 학원에 다닐 것입니다.'], correctOption: 2, points: 10, explanation: 'Câu cuối ghi rõ: "어제는 처음으로 김치찌개를 만들었는데..." → Chọn ③.' },
+      { number: 14, section: 'reading', groupInstruction: '[12~14] 다음을 읽고 중심 생각을 고르십시오.', passage: '요즘 스마트폰을 너무 오래 보는 사람들이 많습니다. 자기 전에 스마트폰을 보면 잠을 잘 못 잡니다. 건강을 위해서 잠자기 한 시간 전에는 스마트폰을 보지 않는 것이 좋습니다.', prompt: '이 글의 중심 생각으로 알맞은 것을 고르십시오.', options: ['새 스마트폰을 사는 것이 좋습니다.', '잠자기 전에 스마트폰을 보지 말아야 합니다.', '아침에 일찍 일어나는 것이 어렵습니다.', '스마트폰으로 영화를 보면 재미있습니다.'], correctOption: 1, points: 10, explanation: 'Ý chính nằm ở câu kết luận: không nên xem điện thoại 1 tiếng trước khi ngủ. Chọn ②.' },
+      { number: 15, section: 'reading', groupInstruction: '[15~16] 다음을 읽고 물음에 답하십시오.', passage: '민수 씨는 매주 일요일마다 집 근처 공원에서 달리기를 합니다. 처음에는 10분만 뛰어도 아주 힘들었습니다. 하지만 매일 조금씩 연습해서 이제는 1시간 동안 쉴 틈 없이 달릴 수 있습니다. 민수 씨는 다음 달 마라톤 대회에 나갈 계획입니다.', prompt: '민수 씨가 다음 달에 하려는 일은 무엇입니까?', options: ['공원에서 수영을 한다.', '마라톤 대회에 참가한다.', '새 운동화를 판다.', '다른 도시로 이사한다.'], correctOption: 1, points: 10, explanation: 'Câu cuối: "다음 달 마라톤 대회에 나갈 계획입니다" (Dự định tháng sau tham gia giải chạy marathon). Chọn ②.' },
+      { number: 16, section: 'reading', groupInstruction: '[15~16] 다음을 읽고 물음에 답하십시오.', passage: '민수 씨는 매주 일요일마다 집 근처 공원에서 달리기를 합니다. 처음에는 10분만 뛰어도 아주 힘들었습니다. 하지만 매일 조금씩 연습해서 이제는 1시간 동안 쉴 틈 없이 달릴 수 있습니다. 민수 씨는 다음 달 마라톤 대회에 나갈 계획입니다.', prompt: '이 글의 내용과 같은 것을 고르십시오.', options: ['민수 씨는 처음부터 1시간을 쉽게 달렸다.', '민수 씨는 일요일마다 공원에서 달린다.', '민수 씨는 달리기를 싫어한다.', '민수 씨는 어제 마라톤 대회에서 1등을 했다.'], correctOption: 1, points: 10, explanation: 'Câu đầu: "매주 일요일마다 집 근처 공원에서 달리기를 합니다." → Chọn ②.' },
+    ];
+
+    function buildFull70Questions() {
+      const l4 = new Set([5, 6, 11, 12, 15, 16, 22, 24, 28, 30]);
+      const r2 = new Set([31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,49,51,53,55,57]);
+      const list = [];
+      for (let n = 1; n <= 30; n++) {
+        const base = SAMPLE_MINI_Q[(n - 1) % 6];
+        list.push({ ...base, number: n, section: 'listening', points: l4.has(n) ? 4 : 3, prompt: `Câu ${n} (Nghe): ${base.prompt}` });
+      }
+      for (let n = 31; n <= 70; n++) {
+        const base = SAMPLE_MINI_Q[6 + ((n - 31) % 10)];
+        list.push({ ...base, number: n, section: 'reading', points: r2.has(n) ? 2 : 3, prompt: `Câu ${n} (Đọc): ${base.prompt}` });
+      }
+      return list;
+    }
+
+    function makeSeedAttempts(exams, students) {
+      const mini = exams[0];
+      const full = exams[1];
+      const mk = (id, roomCode, exam, stu, wrongs, submittedAt, fb) => {
+        const wSet = new Set(wrongs);
+        const ans = {};
+        for (const q of exam.questions) ans[q.number] = wSet.has(q.number) ? (q.correctOption + 1) % 4 : q.correctOption;
+        const g = gradeExam(exam, ans);
+        return {
+          id, roomCode, examId: exam.id, examTitle: exam.title,
+          studentId: stu.id, studentCode: stu.studentCode, studentName: stu.fullName,
+          classId: stu.classId, className: stu.className, answers: ans,
+          ...g, tabLeaveCount: wrongs.length > 6 ? 1 : 0, teacherFeedback: fb,
+          teacherNotesSnapshot: {
+            5: 'Chú ý cụm "사 올게요" (mua rồi quay lại) rất hay ra trong TOPIK I.',
+            12: 'Đọc kỹ chữ "다른 것" (nội dung KHÁC với bảng thông báo) kẻo chọn nhầm!',
+            14: 'Mẹo tìm ý chính: tập trung vào câu kết luận cuối đoạn văn.',
+          },
+          allowStudentReview: true, submittedAt,
+        };
+      };
+      const [s1, s2, s3, s4, s5, s6] = students;
+      return [
+        mk('att_1_1', '102030', mini, s1, [3, 5, 10, 12, 14], '2026-11-16T09:45:00Z', 'Làm tốt phần từ vựng, cần chú ý câu hỏi tìm ý sai (다른 것).'),
+        mk('att_1_2', '102030', mini, s2, [1, 3, 5, 6, 9, 10, 12, 14, 16], '2026-11-16T09:46:00Z', 'Cần ôn thêm từ nối và luyện nghe hội thoại.'),
+        mk('att_1_3', '102030', mini, s3, [5, 12], '2026-11-16T09:43:00Z', 'Xuất sắc! Duy trì phong độ Cấp 2.'),
+        mk('att_1_4', '102030', mini, s4, [2, 4, 5, 6, 10, 11, 12, 14], '2026-11-16T09:47:00Z', 'Đạt Cấp 1, cần luyện thêm phần Nghe.'),
+        mk('att_2_1', '204060', mini, s1, [5, 12], '2026-11-23T09:45:00Z', 'Tiến bộ vượt bậc (+44đ)! Vững Cấp 2.'),
+        mk('att_2_2', '204060', mini, s2, [5, 6, 10, 12, 14], '2026-11-23T09:48:00Z', 'Vượt qua mốc Cấp 1 rất tốt!'),
+        mk('att_2_3', '204060', mini, s3, [12], '2026-11-23T09:41:00Z', 'Top 1 lớp K24 — 190/200!'),
+        mk('att_2_4', '204060', mini, s4, [5, 10, 12, 14, 15], '2026-11-23T09:49:00Z', 'Nghe đã cải thiện rõ rệt.'),
+        mk('att_2_5', '204060', mini, s5, [3, 5, 12, 14], '2026-11-23T09:46:00Z', 'Đạt Cấp 2 ngay đợt thi đầu!'),
+        mk('att_2_6', '204060', mini, s6, [1, 2, 4, 5, 6, 9, 10, 12, 14, 15, 16], '2026-11-23T09:50:00Z', 'Cần phụ đạo thêm từ vựng sơ cấp 1A-1B.'),
+        mk('att_3_1', '305090', full, s1, [5, 12, 16, 22, 28, 42, 51, 60, 68], '2026-11-30T10:35:00Z', 'Đạt Cấp 2 xuất sắc trên đề chuẩn 70 câu!'),
+        mk('att_3_2', '305090', full, s2, [3, 5, 8, 12, 15, 16, 19, 22, 24, 28, 30, 35, 42, 48, 51, 55, 60, 64, 68, 70], '2026-11-30T10:39:00Z', 'Đạt Cấp 2! Tập trung sửa các câu nghe 4 điểm.'),
+        mk('att_3_3', '305090', full, s3, [16, 28, 60, 68], '2026-11-30T10:28:00Z', 'Xuất sắc 188/200 trên đề 70 câu!'),
+      ];
+    }
+
+    function seedIfNeeded(force) {
+      if (!force && localStorage.getItem(LS.init) === '1') return;
+      const exams = [
+        {
+          id: 'exam_mini_01', code: 'TCE-TOPIK1-DEMO',
+          title: 'Đề thi thử nhanh TOPIK I — 16 câu (Mẫu kiểm tra phòng thi)',
+          description: '6 câu Nghe + 10 câu Đọc quy đổi chuẩn 200 điểm, phù hợp chạy thử phòng thi và chữa bài nhanh.',
+          durationMinutes: 20, sourceType: 'sample', questions: SAMPLE_MINI_Q,
+          createdAt: '2026-11-15T08:00:00Z', updatedAt: '2026-11-28T09:30:00Z',
+        },
+        {
+          id: 'exam_full_70', code: 'TCE-TOPIK1-D01',
+          title: 'Đề thi thử TOPIK I Chuẩn 70 câu — Đợt 1 (Thành Công Edu)',
+          description: 'Chuẩn cấu trúc TOPIK I: 30 câu Nghe (100đ) + 40 câu Đọc (100đ), thời gian 100 phút.',
+          durationMinutes: 100, sourceType: 'sample', questions: buildFull70Questions(),
+          createdAt: '2026-11-20T08:00:00Z', updatedAt: '2026-11-30T10:00:00Z',
+        },
+      ];
+      const classes = [
+        { id: 'cls_k24', name: 'TOPIK I - K24 (Sáng 2-4-6)', teacherName: 'Cô Nguyễn Minh Anh', createdAt: '2026-10-01T08:00:00Z' },
+        { id: 'cls_k25', name: 'TOPIK I - K25 (Tối 3-5-7)', teacherName: 'Thầy Trần Quang Huy', createdAt: '2026-10-15T08:00:00Z' },
+      ];
+      const students = [
+        { id: 'stu_1', studentCode: 'TCE001', fullName: 'Nguyễn Thị Lan Anh', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0987654321' },
+        { id: 'stu_2', studentCode: 'TCE002', fullName: 'Trần Văn Đức Mạnh', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0978112233' },
+        { id: 'stu_3', studentCode: 'TCE003', fullName: 'Lê Hoàng Bảo Ngọc', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0966223344' },
+        { id: 'stu_4', studentCode: 'TCE004', fullName: 'Phạm Minh Khôi', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0912334455' },
+        { id: 'stu_5', studentCode: 'TCE005', fullName: 'Đỗ Thuỳ Linh', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0933445566' },
+        { id: 'stu_6', studentCode: 'TCE006', fullName: 'Vũ Gia Huy', classId: 'cls_k24', className: 'TOPIK I - K24 (Sáng 2-4-6)', phone: '0944556677' },
+        { id: 'stu_7', studentCode: 'TCE007', fullName: 'Hoàng Thị Mai Phương', classId: 'cls_k25', className: 'TOPIK I - K25 (Tối 3-5-7)', phone: '0901998877' },
+        { id: 'stu_8', studentCode: 'TCE008', fullName: 'Bùi Quốc Bảo', classId: 'cls_k25', className: 'TOPIK I - K25 (Tối 3-5-7)', phone: '0909887766' },
+      ];
+      localStorage.setItem(LS.exams, JSON.stringify(exams));
+      localStorage.setItem(LS.classes, JSON.stringify(classes));
+      localStorage.setItem(LS.students, JSON.stringify(students));
+      localStorage.setItem(LS.rooms, JSON.stringify([]));
+      localStorage.setItem(LS.participants, JSON.stringify({}));
+      localStorage.setItem(LS.attempts, JSON.stringify(makeSeedAttempts(exams, students)));
+      localStorage.setItem(LS.init, '1');
+    }
+
+    function readStore(key, fallback) {
+      seedIfNeeded(false);
+      try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; }
+    }
+
+    function writeStore(key, val) {
+      localStorage.setItem(key, JSON.stringify(val));
+      try { syncChannel && syncChannel.postMessage({ key, ts: Date.now() }); } catch {}
+    }
+
+    // =========================================================================
+    // APPLICATION STATE
+    // =========================================================================
+    const urlParams = new URLSearchParams(window.location.search);
+    const initialRoomParam = (urlParams.get('room') || '').trim();
+
+    const state = {
+      mode: initialRoomParam ? 'student' : 'landing', // 'landing' | 'teacher' | 'student'
+      teacherTab: 'dashboard', // 'dashboard' | 'exams' | 'room' | 'review' | 'students' | 'settings'
+      examSearch: '',
+      editingExam: null, // null when closed, object when modal open
+      editingQIdx: 0,
+      editingSectionFilter: 'all',
+      builderFeedback: '',
+
+      // Room Control
+      activeRoomCode: null,
+      createExamId: '',
+      createClassId: '',
+      createDuration: 20,
+      createAllowAudio: true,
+
+      // Review Mode
+      reviewRoomCode: '204060',
+      reviewTab: 'projector', // 'projector' | 'student' | 'summary'
+      reviewFilter: 'hardest', // 'hardest' | 'all' | 'listening' | 'reading'
+      reviewQNum: null,
+      reviewAttemptId: null,
+      reviewOnlyWrong: true,
+
+      // Students & History
+      stuClassFilter: 'all',
+      stuSearch: '',
+      selectedStuId: 'stu_1',
+      inspectAttemptId: null,
+      showAddClassModal: false,
+      showAddStuModal: false,
+
+      // Student Mobile Portal
+      studentPortalTab: 'join', // 'join' | 'history'
+      studentRoomInput: initialRoomParam,
+      studentRoomCode: initialRoomParam || null,
+      studentPickId: '',
+      studentSearchText: '',
+      studentAttemptId: null,
+      studentQIdx: 0,
+      studentShowGrid: false,
+      studentReviewFilter: 'wrong',
+      studentTabWarn: false,
+      studentHistoryCode: 'TCE001',
+      studentHistoryInspectId: null,
+    };
+
+    let activeCharts = [];
+    function destroyCharts() {
+      activeCharts.forEach((c) => { try { c.destroy(); } catch {} });
+      activeCharts = [];
+    }
+
+    function getData() {
+      return {
+        exams: readStore(LS.exams, []),
+        classes: readStore(LS.classes, []),
+        students: readStore(LS.students, []),
+        rooms: readStore(LS.rooms, []),
+        participantsMap: readStore(LS.participants, {}),
+        attempts: readStore(LS.attempts, []).sort((a, b) => (b.submittedAt || '').localeCompare(a.submittedAt || '')),
+      };
+    }
+
+    function getRemainingSeconds(room) {
+      if (!room) return 0;
+      if (room.status === 'running' && room.timerStartedAt) {
+        const elapsed = Math.floor((Date.now() - new Date(room.timerStartedAt).getTime()) / 1000);
+        return Math.max(0, (room.remainingSeconds || 0) - elapsed);
+      }
+      return Math.max(0, room.remainingSeconds || 0);
+    }
+
+    // =========================================================================
+    // EXCEL / WORD / PDF PARSERS & EXPORTS
+    // =========================================================================
+    function parseCorrectOpt(v) {
+      const s = String(v ?? '').trim().toUpperCase();
+      if (s === '1' || s === 'A' || s === '①') return 0;
+      if (s === '2' || s === 'B' || s === '②') return 1;
+      if (s === '3' || s === 'C' || s === '③') return 2;
+      if (s === '4' || s === 'D' || s === '④') return 3;
+      const n = Number(s);
+      return n >= 1 && n <= 4 ? n - 1 : 0;
+    }
+
+    function parseTextToQuestions(rawText) {
+      const text = (rawText || '').replace(/\r\n/g, '\n').trim();
+      if (!text) return [];
+      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+      const qRegex = /^(?:Câu\s*|Question\s*|Q\.?\s*|\[)?(\d{1,2})(?:\]|\.|(?:\s*[:)]))\s*(.*)$/i;
+      const grpRegex = /^\[(\d{1,2})\s*[~-]\s*(\d{1,2})\]\s*(.+)$/;
+      const ansRegex = /^(?:Đáp án|Dap an|Answer|Key|정답)\s*[:\-]?\s*([1-4A-D①②③④])/i;
+      const expRegex = /^(?:Giải thích|Giai thich|Lời giải|Explanation|해설)\s*[:\-]?\s*(.+)$/i;
+
+      let sec = 'listening', grp = '';
+      const blocks = [];
+      let cur = null;
+      for (const l of lines) {
+        if (/^(?:PHẦN\s*ĐỌC|읽기|READING)/i.test(l)) { sec = 'reading'; continue; }
+        if (/^(?:PHẦN\s*NGHE|듣기|LISTENING)/i.test(l)) { sec = 'listening'; continue; }
+        const gm = l.match(grpRegex);
+        if (gm) { grp = l; if (Number(gm[1]) >= 31) sec = 'reading'; continue; }
+        const qm = l.match(qRegex);
+        if (qm && Number(qm[1]) >= 1 && Number(qm[1]) <= 70) {
+          if (cur) blocks.push(cur);
+          const qn = Number(qm[1]);
+          cur = { number: qn, section: qn >= 31 ? 'reading' : sec, groupInstruction: grp || undefined, lines: qm[2] ? [qm[2]] : [] };
+          continue;
+        }
+        if (cur) cur.lines.push(l);
+      }
+      if (cur) blocks.push(cur);
+
+      return blocks.map((b) => {
+        let correctOption = 0, explanation = '';
+        const clean = [];
+        for (const l of b.lines) {
+          const am = l.match(ansRegex);
+          if (am) { correctOption = parseCorrectOpt(am[1]); continue; }
+          const em = l.match(expRegex);
+          if (em) { explanation = em[1].trim(); continue; }
+          clean.push(l);
+        }
+        const body = clean.join('\n');
+        let opts = ['①', '②', '③', '④'], stem = body;
+        const m1 = body.match(/①([\s\S]*?)②([\s\S]*?)③([\s\S]*?)④([\s\S]*)$/);
+        const m2 = body.match(/(?:^|\n|\s)A[.)]\s*([\s\S]*?)(?:\n|\s)B[.)]\s*([\s\S]*?)(?:\n|\s)C[.)]\s*([\s\S]*?)(?:\n|\s)D[.)]\s*([\s\S]*)$/);
+        if (m1) { stem = body.slice(0, m1.index).trim(); opts = [m1[1].trim(), m1[2].trim(), m1[3].trim(), m1[4].trim()]; }
+        else if (m2) { stem = body.slice(0, m2.index).trim(); opts = [m2[1].trim(), m2[2].trim(), m2[3].trim(), m2[4].trim()]; }
+        const sLines = stem.split('\n').filter(Boolean);
+        const prompt = sLines.length ? sLines[sLines.length - 1] : `Câu ${b.number}`;
+        const extra = sLines.length > 1 ? sLines.slice(0, -1).join('\n') : undefined;
+        return {
+          number: b.number, section: b.section, groupInstruction: b.groupInstruction,
+          passage: b.section === 'reading' ? extra : undefined,
+          listeningScript: b.section === 'listening' ? extra : undefined,
+          prompt, options: opts, correctOption, points: 3, explanation: explanation || undefined,
+        };
+      });
+    }
+
+    function downloadExcelTemplate() {
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet([
+        { SoCau: 1, PhanThi: 'NGHE', HuongDanNhom: '[1~4] 다음을 듣고 물음에 맞는 대답을 고르십시오.', DoanVan_ScriptNghe: '여자: 오늘 날씨가 어때요?', CauHoi: '알맞은 대답을 고르십시오.', DapAn1: '오늘이 수요일이에요.', DapAn2: '아주 맑고 따뜻해요.', DapAn3: '한국어를 공부해요.', DapAn4: '내일 학교에 가요.', DapAnDung: 2, Diem: 4, GiaiThich: 'Hỏi về thời tiết → chọn ②.', AudioBatDau_Giay: 0, AudioKetThuc_Giay: 15 },
+        { SoCau: 31, PhanThi: 'DOC', HuongDanNhom: '[31~33] 무엇에 대한 이야기입니까?', DoanVan_ScriptNghe: '저는 사과와 바나나를 좋아합니다.', CauHoi: '무엇에 대한 이야기입니까?', DapAn1: '과일', DapAn2: '계절', DapAn3: '운동', DapAn4: '직업', DapAnDung: 1, Diem: 2, GiaiThich: 'Táo và chuối là trái cây (과일).', AudioBatDau_Giay: '', AudioKetThuc_Giay: '' },
+      ]);
+      XLSX.utils.book_append_sheet(wb, ws, 'CauHoi');
+      XLSX.writeFile(wb, 'Mau_De_Thi_TOPIK_I_ThanhCongEdu.xlsx');
+    }
+
+    function exportAttemptsExcel(prefix, list) {
+      const rows = list.map((a, i) => ({
+        STT: i + 1, MaHS: a.studentCode, HoTen: a.studentName, Lop: a.className,
+        DeThi: a.examTitle, Phong: a.roomCode,
+        DiemNghe: `${a.listeningScore}/${a.listeningMax}`,
+        DiemDoc: `${a.readingScore}/${a.readingMax}`,
+        TongDiem: `${a.totalScore}/${a.totalMax}`,
+        XepLoai: a.topikLevel, CanhBaoTab: a.tabLeaveCount || 0,
+        NhanXetGV: a.teacherFeedback || '', ThoiGian: fmtDate(a.submittedAt),
+      }));
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'KetQua_TOPIK_I');
+      XLSX.writeFile(wb, `${prefix}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    }
+
+    // =========================================================================
+    // LIVE ROOM & SUBMISSION ACTIONS
+    // =========================================================================
+    function submitStudentAttempt(room, exam, participant, forced) {
+      const graded = gradeExam(exam, participant.answers || {});
+      const now = new Date().toISOString();
+      const pMap = readStore(LS.participants, {});
+      const pList = pMap[room.roomCode] || [];
+      const idx = pList.findIndex((p) => p.attemptId === participant.attemptId);
+      const updatedP = {
+        ...participant,
+        ...graded,
+        answeredCount: Object.keys(participant.answers || {}).length,
+        status: forced ? 'force_submitted' : 'submitted',
+        submittedAt: now,
+      };
+      if (idx >= 0) pList[idx] = updatedP; else pList.push(updatedP);
+      pMap[room.roomCode] = pList;
+      writeStore(LS.participants, pMap);
+
+      const attempts = readStore(LS.attempts, []);
+      const rec = {
+        id: participant.attemptId, roomCode: room.roomCode, examId: exam.id, examTitle: exam.title,
+        studentId: participant.studentId, studentCode: participant.studentCode, studentName: participant.studentName,
+        classId: room.classId, className: room.className, answers: participant.answers || {},
+        ...graded, tabLeaveCount: participant.tabLeaveCount || 0,
+        teacherFeedback: participant.teacherFeedback || '',
+        teacherNotesSnapshot: room.teacherNotes || {},
+        allowStudentReview: !!room.allowStudentReview, submittedAt: now,
+      };
+      const aIdx = attempts.findIndex((a) => a.id === rec.id);
+      if (aIdx >= 0) attempts[aIdx] = rec; else attempts.unshift(rec);
+      writeStore(LS.attempts, attempts);
+    }
+
+    // =========================================================================
+    // RENDERERS
+    // =========================================================================
+    function renderLanding() {
+      const fbConfigured = !!localStorage.getItem(LS.fbConfig);
+      return `
+        <div class="flex min-h-screen flex-col">
+          <header class="tce-gradient border-b-2 border-amber-400/50 px-6 py-4 text-white shadow-lg">
+            <div class="mx-auto flex max-w-6xl items-center justify-between">
+              <div class="flex items-center gap-3.5">
+                <img src="./logo.jpg" onerror="this.style.display='none'" alt="Thành Công Edu" class="h-12 w-12 rounded-xl bg-white object-contain p-1 shadow" />
+                <div>
+                  <div class="text-xs font-bold uppercase tracking-widest text-amber-300">CÔNG TY THÀNH CÔNG EDU</div>
+                  <h1 class="text-lg font-extrabold sm:text-xl">Hệ thống Thi thử TOPIK I Trực tuyến</h1>
+                </div>
+              </div>
+              <span class="hidden sm:inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${fbConfigured ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-400/20 text-amber-200'}">
+                ${fbConfigured ? '☁️ Firebase Cloud' : '⚡ Sẵn sàng chạy thử đa tab'}
+              </span>
+            </div>
+          </header>
+
+          <main class="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-5 py-10">
+            <div class="mb-8 text-center">
+              <span class="inline-flex items-center rounded-full bg-blue-100 px-4 py-1.5 text-xs font-extrabold text-blue-800">
+                🇰🇷 Chuẩn cấu trúc TOPIK I — Nghe 30 câu (100đ) + Đọc 40 câu (100đ)
+              </span>
+              <h2 class="mt-3 text-3xl font-extrabold text-slate-900 sm:text-4xl">Chọn vai trò để bắt đầu</h2>
+              <p class="mt-2 text-sm text-slate-500">Học sinh thi trực tiếp trên điện thoại · Giáo viên soạn đề, coi thi realtime & chữa bài trên máy tính</p>
+            </div>
+
+            <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
+              <button data-action="enter-student" class="group flex flex-col justify-between rounded-3xl border-2 border-slate-200 bg-white p-7 text-left shadow-sm transition hover:-translate-y-1 hover:border-blue-500 hover:shadow-xl">
+                <div>
+                  <div class="mb-4 inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-100 text-2xl transition group-hover:bg-blue-600">📱</div>
+                  <h3 class="text-xl font-extrabold text-slate-900">Học sinh thi trên Điện thoại</h3>
+                  <p class="mt-2 text-sm leading-relaxed text-slate-600">Nhập mã phòng thi 6 số (hoặc quét mã QR trên lớp), chọn tên mình để làm bài thi thử TOPIK I, xem kết quả chữa bài & tra cứu lịch sử điểm cá nhân.</p>
+                  <ul class="mt-4 space-y-1.5 text-xs font-medium text-slate-500">
+                    <li>✅ Giao diện tối ưu cho màn hình điện thoại cảm ứng</li>
+                    <li>✅ Xem ngay câu làm sai, lời giải & ghi chú giáo viên</li>
+                  </ul>
+                </div>
+                <div class="mt-6 font-bold text-blue-600">Vào cổng học sinh →</div>
+              </button>
+
+              <button data-action="enter-teacher" class="group flex flex-col justify-between rounded-3xl border-2 border-slate-200 bg-white p-7 text-left shadow-sm transition hover:-translate-y-1 hover:border-amber-400 hover:shadow-xl">
+                <div>
+                  <div class="mb-4 inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-2xl transition group-hover:bg-tce-deep">💻</div>
+                  <h3 class="text-xl font-extrabold text-slate-900">Giáo viên quản lý trên Máy tính</h3>
+                  <p class="mt-2 text-sm leading-relaxed text-slate-600">Tạo đề hoặc tải đề có sẵn (Excel, Word, PDF, Audio MP3), mở phòng thi kiểm soát realtime, chữa bài chiếu trên lớp & quản lý lịch sử điểm từng học sinh.</p>
+                  <ul class="mt-4 space-y-1.5 text-xs font-medium text-slate-500">
+                    <li>✅ Giám sát tiến độ & cảnh báo rời màn hình từng học sinh</li>
+                    <li>✅ Phân tích câu sai nhiều nhất & xuất bảng điểm Excel</li>
+                  </ul>
+                </div>
+                <div class="mt-6 font-bold text-tce-deep">Vào cổng giáo viên →</div>
+              </button>
+            </div>
+          </main>
+
+          <footer class="border-t border-slate-200 bg-white py-4 text-center text-xs text-slate-400">
+            © 2026 Công ty Thành Công Edu — Hệ thống Thi thử TOPIK I Trực tuyến
+          </footer>
+        </div>
+      `;
+    }
+
+    function renderTeacherShell(data) {
+      const tabs = [
+        { id: 'dashboard', label: '📊 Tổng quan' },
+        { id: 'exams', label: `📝 Ngân hàng đề (${data.exams.length})` },
+        { id: 'room', label: '📡 Phòng thi Realtime' },
+        { id: 'review', label: '🎯 Chữa bài & Lỗi sai' },
+        { id: 'students', label: `👨‍🎓 Học sinh & Điểm (${data.students.length})` },
+        { id: 'settings', label: '⚙️ Cài đặt Firebase' },
+      ];
+
+      let content = '';
+      if (state.teacherTab === 'dashboard') content = renderTeacherDashboard(data);
+      else if (state.teacherTab === 'exams') content = renderExamBank(data);
+      else if (state.teacherTab === 'room') content = renderRoomControl(data);
+      else if (state.teacherTab === 'review') content = renderReviewMode(data);
+      else if (state.teacherTab === 'students') content = renderStudentsHistory(data);
+      else if (state.teacherTab === 'settings') content = renderSettings();
+
+      return `
+        <div class="flex min-h-screen bg-slate-100">
+          <aside class="tce-gradient sticky top-0 hidden h-screen w-64 shrink-0 flex-col justify-between p-4 text-white lg:flex">
+            <div>
+              <div class="mb-6 flex items-center gap-3 rounded-2xl bg-white/10 p-3">
+                <img src="./logo.jpg" onerror="this.style.display='none'" alt="TCE" class="h-10 w-10 rounded-xl bg-white object-contain p-0.5" />
+                <div class="min-w-0">
+                  <div class="truncate text-[11px] font-bold uppercase tracking-wider text-amber-300">THÀNH CÔNG EDU</div>
+                  <div class="truncate text-sm font-extrabold">TOPIK I · Giáo viên</div>
+                </div>
+              </div>
+              <nav class="space-y-1.5">
+                ${tabs.map((t) => `
+                  <button data-teacher-tab="${t.id}" class="flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left text-xs font-bold transition ${state.teacherTab === t.id ? 'bg-white text-tce-deep shadow-md' : 'text-blue-100 hover:bg-white/10'}">
+                    <span>${t.label}</span>
+                  </button>
+                `).join('')}
+              </nav>
+            </div>
+            <div class="space-y-2 border-t border-white/15 pt-4">
+              <button data-action="enter-student" class="w-full rounded-xl bg-amber-400 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300">📱 Chuyển giao diện ĐT</button>
+              <button data-action="go-home" class="w-full rounded-xl bg-white/10 py-2 text-xs font-semibold text-blue-100 hover:bg-white/20">← Về trang chủ</button>
+            </div>
+          </aside>
+
+          <div class="flex min-w-0 flex-1 flex-col">
+            <div class="tce-gradient flex items-center gap-1.5 overflow-x-auto px-4 py-3 text-white lg:hidden">
+              <span class="mr-2 shrink-0 text-xs font-extrabold text-amber-300">TCE TOPIK I</span>
+              ${tabs.map((t) => `
+                <button data-teacher-tab="${t.id}" class="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-bold ${state.teacherTab === t.id ? 'bg-white text-tce-deep' : 'bg-white/10 text-blue-100'}">${t.label}</button>
+              `).join('')}
+            </div>
+            <main class="mx-auto w-full max-w-7xl flex-1 p-5 sm:p-7">${content}</main>
+          </div>
+        </div>
+        ${state.editingExam ? renderExamBuilderModal() : ''}
+        ${state.showAddClassModal ? renderAddClassModal() : ''}
+        ${state.showAddStuModal ? renderAddStudentModal(data) : ''}
+        ${state.inspectAttemptId ? renderInspectAttemptModal(data) : ''}
+      `;
+    }
+
+    function renderTeacherDashboard(data) {
+      const n = data.attempts.length;
+      const passed = data.attempts.filter((a) => a.topikLevel !== 'Chưa đạt').length;
+      const passRate = n ? Math.round((passed / n) * 100) : 0;
+      const avg = n ? Math.round(data.attempts.reduce((s, a) => s + a.totalScore, 0) / n) : 0;
+      return `
+        <div class="space-y-6">
+          <div class="tce-gradient flex flex-wrap items-center justify-between gap-4 rounded-2xl p-6 text-white shadow-lg">
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider text-amber-300">TRUNG TÂM TIẾNG HÀN THÀNH CÔNG EDU</div>
+              <h2 class="mt-1 text-2xl font-extrabold">Hệ thống Thi thử TOPIK I & Chữa bài Realtime</h2>
+              <p class="mt-1 text-sm text-blue-100">Tạo đề Excel/Word/PDF · Học sinh thi điện thoại · Giáo viên kiểm soát & chữa bài máy tính</p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button data-teacher-tab="room" class="rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-extrabold text-slate-950 shadow hover:bg-amber-300">📡 Mở phòng thi ngay</button>
+              <button data-action="new-exam" class="rounded-xl bg-white/15 px-4 py-2.5 text-sm font-bold text-white hover:bg-white/25">+ Tạo / Tải đề thi</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div class="text-xs font-bold text-slate-400">NGÂN HÀNG ĐỀ THI</div><div class="mt-2 text-3xl font-extrabold">${data.exams.length}</div><div class="mt-1 text-xs text-slate-500">Đề TOPIK I sẵn sàng</div></div>
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div class="text-xs font-bold text-slate-400">TỔNG HỌC SINH</div><div class="mt-2 text-3xl font-extrabold">${data.students.length}</div><div class="mt-1 text-xs text-slate-500">Lưu hồ sơ điểm riêng</div></div>
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div class="text-xs font-bold text-slate-400">LƯỢT THI ĐÃ LƯU</div><div class="mt-2 text-3xl font-extrabold">${n}</div><div class="mt-1 text-xs text-slate-500">Điểm TB: ${avg}/200</div></div>
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"><div class="text-xs font-bold text-slate-400">TỶ LỆ ĐẠT CẤP 1 & 2</div><div class="mt-2 text-3xl font-extrabold text-emerald-700">${passRate}%</div><div class="mt-1 text-xs text-slate-500">Chuẩn đậu ≥ 80/200đ</div></div>
+          </div>
+
+          <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div class="mb-3 flex items-center justify-between">
+              <h3 class="text-sm font-extrabold text-slate-900">Bài thi nộp gần đây nhất</h3>
+              <button data-teacher-tab="review" class="text-xs font-bold text-blue-600 hover:underline">Mở Chế độ Chữa bài →</button>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-slate-50 uppercase text-slate-400">
+                  <tr><th class="px-3 py-2.5">Học sinh</th><th class="px-3 py-2.5">Đề thi</th><th class="px-3 py-2.5">Nghe / Đọc</th><th class="px-3 py-2.5">Tổng</th><th class="px-3 py-2.5">Xếp loại</th><th class="px-3 py-2.5 text-right">Thao tác</th></tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${data.attempts.slice(0, 8).map((a) => `
+                    <tr class="hover:bg-slate-50">
+                      <td class="px-3 py-2.5"><div class="font-bold text-slate-900">${esc(a.studentName)}</div><div class="font-mono text-[10px] text-slate-400">${esc(a.studentCode)}</div></td>
+                      <td class="max-w-[240px] truncate px-3 py-2.5 text-slate-600">${esc(a.examTitle)}</td>
+                      <td class="px-3 py-2.5 text-slate-600">${a.listeningScore} / ${a.readingScore}</td>
+                      <td class="px-3 py-2.5 font-extrabold text-slate-900">${a.totalScore}/${a.totalMax}</td>
+                      <td class="px-3 py-2.5">${levelBadgeHtml(a.topikLevel)}</td>
+                      <td class="px-3 py-2.5 text-right"><button data-open-review="${esc(a.roomCode)}" class="rounded-lg bg-amber-50 px-2.5 py-1 font-bold text-amber-800 hover:bg-amber-100">Chữa bài</button></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderExamBank(data) {
+      const list = data.exams.filter((e) =>
+        e.title.toLowerCase().includes(state.examSearch.toLowerCase()) ||
+        (e.code || '').toLowerCase().includes(state.examSearch.toLowerCase())
+      );
+      return `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-extrabold text-slate-900">Ngân hàng đề thi TOPIK I</h2>
+              <p class="text-sm text-slate-500">Soạn trực tiếp hoặc tải đề có sẵn từ Excel (.xlsx), Word (.docx), PDF (.pdf) & Audio (.mp3)</p>
+            </div>
+            <button data-action="new-exam" class="rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-bold text-white shadow hover:bg-blue-700">+ Tạo đề mới / Tải đề lên</button>
+          </div>
+          <input id="examSearchInput" value="${esc(state.examSearch)}" placeholder="Tìm theo tên hoặc mã đề..." class="w-full max-w-md rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm shadow-sm focus:border-blue-500 focus:outline-none" />
+          <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            ${list.map((ex) => {
+              const lc = ex.questions.filter((q) => q.section === 'listening').length;
+              const rc = ex.questions.filter((q) => q.section === 'reading').length;
+              const pts = ex.questions.reduce((s, q) => s + (Number(q.points) || 0), 0);
+              return `
+                <div class="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm hover:border-blue-300">
+                  <div>
+                    <div class="mb-2 flex items-center justify-between">
+                      <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs font-bold text-slate-700">${esc(ex.code)}</span>
+                      <span class="rounded-full bg-blue-50 px-2.5 py-0.5 text-[11px] font-bold text-blue-700">${esc(ex.sourceType || 'manual')}</span>
+                    </div>
+                    <h3 class="text-base font-bold text-slate-900">${esc(ex.title)}</h3>
+                    <p class="mt-1 text-xs text-slate-500">${esc(ex.description || '')}</p>
+                    <div class="mt-3 flex flex-wrap gap-2 text-xs font-semibold">
+                      <span class="rounded-lg bg-blue-50 px-2.5 py-1 text-blue-700">🎧 Nghe: ${lc} câu</span>
+                      <span class="rounded-lg bg-purple-50 px-2.5 py-1 text-purple-700">📖 Đọc: ${rc} câu</span>
+                      <span class="rounded-lg bg-slate-100 px-2.5 py-1 text-slate-700">⏱ ${ex.durationMinutes}p · ${pts}đ</span>
+                      ${ex.listeningAudioName ? `<span class="rounded-lg bg-indigo-50 px-2.5 py-1 text-indigo-700">🎵 ${esc(ex.listeningAudioName)}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                    <span class="text-[11px] text-slate-400">${fmtDate(ex.updatedAt)}</span>
+                    <div class="flex gap-1.5">
+                      <button data-start-exam="${esc(ex.id)}" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700">▶ Mở phòng thi</button>
+                      <button data-edit-exam="${esc(ex.id)}" class="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100">Sửa</button>
+                      <button data-delete-exam="${esc(ex.id)}" class="rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50">Xóa</button>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderExamBuilderModal() {
+      const ex = state.editingExam;
+      const qs = ex.questions || [];
+      if (state.editingQIdx >= qs.length) state.editingQIdx = Math.max(0, qs.length - 1);
+      const q = qs[state.editingQIdx];
+      const lPts = qs.filter((x) => x.section === 'listening').reduce((s, x) => s + (Number(x.points) || 0), 0);
+      const rPts = qs.filter((x) => x.section === 'reading').reduce((s, x) => s + (Number(x.points) || 0), 0);
+
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 backdrop-blur-sm">
+          <div class="flex h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div class="tce-gradient flex items-center justify-between px-6 py-4 text-white">
+              <div>
+                <h2 class="text-base font-extrabold">Trình soạn đề & Tải đề TOPIK I có sẵn</h2>
+                <p class="text-xs text-blue-100">Nhập nhanh từ Excel (.xlsx), Word (.docx), PDF (.pdf), Audio (.mp3) hoặc soạn trực tiếp</p>
+              </div>
+              <div class="flex gap-2">
+                <button data-action="save-exam" class="rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300">💾 Lưu đề thi</button>
+                <button data-action="close-exam-modal" class="rounded-xl bg-white/15 px-3 py-2 text-xs font-bold">✕ Đóng</button>
+              </div>
+            </div>
+
+            <div class="border-b border-slate-200 bg-slate-50 px-6 py-3">
+              <div class="grid grid-cols-1 gap-2.5 md:grid-cols-12">
+                <input id="ebTitle" value="${esc(ex.title)}" placeholder="Tên đề thi TOPIK I *" class="md:col-span-5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold" />
+                <input id="ebCode" value="${esc(ex.code)}" placeholder="Mã đề" class="md:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm" />
+                <input id="ebDur" type="number" value="${ex.durationMinutes}" class="md:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-bold" />
+                <div class="md:col-span-3 flex items-center justify-center rounded-lg border border-slate-200 bg-white px-2 text-xs font-bold">
+                  <span class="text-blue-700">Nghe: ${lPts}đ</span> &nbsp;|&nbsp; <span class="text-purple-700">Đọc: ${rPts}đ</span>
+                </div>
+              </div>
+              <div class="mt-2.5 flex flex-wrap items-center gap-2">
+                <button data-action="dl-excel-tpl" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100">⬇ Tải Excel mẫu</button>
+                <label class="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700">📊 Nhập Excel (.xlsx)<input id="impExcel" type="file" accept=".xlsx,.xls,.csv" class="hidden" /></label>
+                <label class="cursor-pointer rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">📄 Tải Word (.docx)<input id="impWord" type="file" accept=".docx" class="hidden" /></label>
+                <label class="cursor-pointer rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700">📕 Tải PDF (.pdf)<input id="impPdf" type="file" accept=".pdf" class="hidden" /></label>
+                <label class="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">🎵 ${ex.listeningAudioName ? esc(ex.listeningAudioName.slice(0, 16)) : 'Tải file nghe (.mp3)'}<input id="impAudio" type="file" accept="audio/*" class="hidden" /></label>
+                <button data-action="gen-70" class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">✨ Tạo khung 70 câu chuẩn</button>
+              </div>
+              ${state.builderFeedback ? `<div class="mt-2 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800">${esc(state.builderFeedback)}</div>` : ''}
+            </div>
+
+            <div class="flex min-h-0 flex-1 overflow-hidden">
+              <div class="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-slate-50">
+                <div class="grid grid-cols-2 gap-1.5 border-b border-slate-200 p-2.5">
+                  <button data-add-q="listening" class="rounded-lg bg-blue-50 py-1.5 text-xs font-bold text-blue-700 hover:bg-blue-100">+ Câu Nghe</button>
+                  <button data-add-q="reading" class="rounded-lg bg-purple-50 py-1.5 text-xs font-bold text-purple-700 hover:bg-purple-100">+ Câu Đọc</button>
+                </div>
+                <div class="flex-1 space-y-1 overflow-y-auto p-2">
+                  ${qs.map((item, idx) => `
+                    <button data-select-q="${idx}" class="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs ${idx === state.editingQIdx ? 'bg-blue-600 font-bold text-white' : 'bg-white text-slate-700 hover:bg-slate-100'}">
+                      <span class="truncate">Câu ${item.number} · ${item.section === 'listening' ? 'Nghe' : 'Đọc'}</span>
+                      <span class="text-[10px] opacity-80">${OPT_SYM[item.correctOption]} · ${item.points}đ</span>
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+
+              ${q ? `
+                <div class="flex-1 space-y-3 overflow-y-auto p-5">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                    <div class="flex items-center gap-2">
+                      <span class="rounded-lg bg-tce-deep px-2.5 py-1 text-xs font-extrabold text-white">Câu ${q.number}</span>
+                      <select id="qSec" class="rounded-lg border border-slate-300 px-2 py-1 text-xs font-bold">
+                        <option value="listening" ${q.section === 'listening' ? 'selected' : ''}>Phần Nghe (듣기)</option>
+                        <option value="reading" ${q.section === 'reading' ? 'selected' : ''}>Phần Đọc (읽기)</option>
+                      </select>
+                      <label class="text-xs font-semibold">Điểm: <input id="qPts" type="number" value="${q.points}" class="w-14 rounded border border-slate-300 px-1.5 py-0.5 text-center font-bold" /></label>
+                    </div>
+                    <button data-action="del-current-q" class="rounded-lg px-2.5 py-1 text-xs font-bold text-rose-600 hover:bg-rose-50">Xóa câu</button>
+                  </div>
+
+                  <div>
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">${q.section === 'listening' ? 'Script bài nghe (hiển thị khi chữa bài & hỗ trợ đọc tiếng Hàn)' : 'Đoạn văn / Nội dung bài đọc (한국어)'}</label>
+                    <textarea id="qPassage" rows="3" class="font-kr w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">${esc(q.section === 'listening' ? (q.listeningScript || '') : (q.passage || ''))}</textarea>
+                  </div>
+
+                  <div>
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">Câu hỏi chính *</label>
+                    <input id="qPrompt" value="${esc(q.prompt || '')}" class="font-kr w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold" />
+                  </div>
+
+                  <div>
+                    <label class="mb-1.5 block text-xs font-semibold text-slate-600">4 đáp án (bấm vào ①②③④ để chọn đáp án đúng)</label>
+                    <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
+                      ${OPT_SYM.map((sym, i) => `
+                        <div class="flex items-center gap-2 rounded-xl border p-2 ${q.correctOption === i ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200'}">
+                          <button data-set-correct="${i}" class="h-8 w-8 shrink-0 rounded-lg font-extrabold ${q.correctOption === i ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600'}">${sym}</button>
+                          <input data-q-opt="${i}" value="${esc(q.options[i] || '')}" class="font-kr w-full bg-transparent text-sm focus:outline-none" placeholder="Đáp án ${sym}" />
+                        </div>
+                      `).join('')}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">Lời giải thích (hiển thị khi chữa bài cho học sinh)</label>
+                    <textarea id="qExp" rows="2" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">${esc(q.explanation || '')}</textarea>
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderRoomControl(data) {
+      const room = data.rooms.find((r) => r.roomCode === state.activeRoomCode);
+      if (!room) {
+        const selExId = state.createExamId || (data.exams[0] && data.exams[0].id) || '';
+        const selClsId = state.createClassId || (data.classes[0] && data.classes[0].id) || '';
+        return `
+          <div class="space-y-6">
+            <div>
+              <h2 class="text-xl font-extrabold text-slate-900">Điều khiển Phòng thi trực tuyến (Máy tính Giáo viên)</h2>
+              <p class="text-sm text-slate-500">Học sinh quét QR hoặc nhập mã 6 số trên điện thoại — giáo viên kiểm soát thời gian, giám sát & thu bài realtime</p>
+            </div>
+            <div class="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div class="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-7">
+                <h3 class="text-base font-extrabold text-slate-900">📡 Khởi tạo phòng thi mới</h3>
+                <div>
+                  <label class="mb-1 block text-xs font-semibold text-slate-600">1. Chọn đề thi TOPIK I</label>
+                  <select id="crExam" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium">
+                    ${data.exams.map((ex) => `<option value="${esc(ex.id)}" ${ex.id === selExId ? 'selected' : ''}>[${esc(ex.code)}] ${esc(ex.title)} (${ex.questions.length} câu)</option>`).join('')}
+                  </select>
+                </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">2. Chọn lớp dự thi</label>
+                    <select id="crClass" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium">
+                      ${data.classes.map((c) => `<option value="${esc(c.id)}" ${c.id === selClsId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                      <option value="all">Tất cả học sinh trung tâm</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="mb-1 block text-xs font-semibold text-slate-600">3. Thời gian (phút)</label>
+                    <input id="crDur" type="number" min="5" max="180" value="${state.createDuration}" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-bold" />
+                  </div>
+                </div>
+                <label class="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 p-3 text-xs font-medium text-slate-700">
+                  <input id="crAudio" type="checkbox" ${state.createAllowAudio ? 'checked' : ''} class="h-4 w-4" />
+                  Cho phép học sinh tự phát âm thanh phần Nghe trên điện thoại
+                </label>
+                <button data-action="create-room" class="w-full rounded-xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow hover:bg-blue-700">+ Tạo phòng thi & Lấy Mã QR</button>
+              </div>
+
+              <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-5">
+                <h3 class="mb-3 text-base font-extrabold text-slate-900">Phòng thi gần đây</h3>
+                ${data.rooms.length === 0 ? `<div class="rounded-xl border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400">Chưa mở phòng thi nào. Hãy tạo phòng mới bên trái!</div>` : `
+                  <div class="space-y-2">
+                    ${data.rooms.slice(0, 6).map((r) => `
+                      <div class="flex items-center justify-between rounded-xl border border-slate-200 p-3">
+                        <div class="min-w-0">
+                          <div class="font-mono text-sm font-extrabold text-blue-700">#${esc(r.roomCode)}</div>
+                          <div class="truncate text-xs font-semibold">${esc(r.examTitle)}</div>
+                        </div>
+                        <div class="ml-2 flex gap-1.5">
+                          <button data-select-room="${esc(r.roomCode)}" class="rounded-lg bg-blue-50 px-2.5 py-1 text-xs font-bold text-blue-700">Điều khiển</button>
+                          <button data-open-review="${esc(r.roomCode)}" class="rounded-lg bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-800">Chữa bài</button>
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+                `}
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      const participants = (data.participantsMap[room.roomCode] || []).slice().sort((a, b) => a.studentCode.localeCompare(b.studentCode));
+      const rem = getRemainingSeconds(room);
+      const joinUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
+      const submittedCount = participants.filter((p) => p.status === 'submitted' || p.status === 'force_submitted').length;
+      const warnCount = participants.filter((p) => (p.tabLeaveCount || 0) > 0).length;
+
+      return `
+        <div class="space-y-5">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xl font-extrabold text-slate-900">Phòng thi Realtime #${esc(room.roomCode)}</h2>
+            <button data-select-room="" class="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700">← Danh sách phòng</button>
+          </div>
+
+          <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div class="tce-gradient flex items-center justify-between gap-4 rounded-2xl p-5 text-white shadow-lg lg:col-span-5">
+              <div class="min-w-0">
+                <div class="text-xs font-bold uppercase text-amber-300">MÃ PHÒNG HỌC SINH NHẬP TRÊN ĐT</div>
+                <div class="mt-1 font-mono text-4xl font-extrabold tracking-widest">${esc(room.roomCode)}</div>
+                <div class="mt-1 truncate text-xs text-blue-100">${esc(room.examTitle)}</div>
+                <div class="mt-3 flex flex-wrap gap-2">
+                  <button data-copy-url="${esc(joinUrl)}" class="rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-bold hover:bg-white/25">📋 Copy link</button>
+                  <a href="${esc(joinUrl)}" target="_blank" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 hover:bg-amber-300">📱 Mở tab thử ĐT</a>
+                </div>
+              </div>
+              <canvas id="roomQrCanvas" class="h-28 w-28 shrink-0 rounded-xl bg-white p-1.5 shadow"></canvas>
+            </div>
+
+            <div class="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div class="text-xs font-semibold uppercase text-slate-400">Đồng hồ đồng bộ phòng thi</div>
+                  <div class="mt-1 flex items-center gap-3">
+                    <span id="liveRoomTimer" class="font-mono text-4xl font-extrabold text-slate-900">${fmtSec(rem)}</span>
+                    <span class="rounded-full px-3 py-1 text-xs font-bold ${room.status === 'running' ? 'bg-emerald-100 text-emerald-800' : room.status === 'waiting' ? 'bg-amber-100 text-amber-800' : room.status === 'paused' ? 'bg-orange-100 text-orange-800' : 'bg-slate-200 text-slate-800'}">
+                      ${room.status === 'waiting' ? 'Đang chờ bắt đầu' : room.status === 'running' ? '● Đang làm bài' : room.status === 'paused' ? '⏸ Tạm dừng' : '✓ Đã kết thúc'}
+                    </span>
+                  </div>
+                </div>
+                <div class="flex gap-2 text-center">
+                  <div class="rounded-xl bg-blue-50 px-3 py-2"><div class="text-lg font-extrabold text-blue-700">${participants.length}</div><div class="text-[10px] font-bold text-blue-600">Đã vào</div></div>
+                  <div class="rounded-xl bg-emerald-50 px-3 py-2"><div class="text-lg font-extrabold text-emerald-700">${submittedCount}</div><div class="text-[10px] font-bold text-emerald-600">Đã nộp</div></div>
+                  <div class="rounded-xl ${warnCount ? 'bg-rose-50' : 'bg-slate-100'} px-3 py-2"><div class="text-lg font-extrabold ${warnCount ? 'text-rose-600' : 'text-slate-600'}">${warnCount}</div><div class="text-[10px] font-bold text-slate-500">Rời tab</div></div>
+                </div>
+              </div>
+
+              <div class="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-4">
+                ${room.status === 'waiting' ? `<button data-room-cmd="start" class="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-emerald-700">▶ Bắt đầu làm bài</button>` : ''}
+                ${room.status === 'running' ? `<button data-room-cmd="pause" class="rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-white">⏸ Tạm dừng</button>` : ''}
+                ${room.status === 'paused' ? `<button data-room-cmd="resume" class="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white">▶ Tiếp tục</button>` : ''}
+                ${(room.status === 'running' || room.status === 'paused') ? `
+                  <button data-room-cmd="add5" class="rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-700">+5 phút</button>
+                  <button data-room-cmd="force-all" class="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-rose-700">⏹ Thu bài đồng loạt</button>
+                ` : ''}
+                <button data-room-cmd="toggle-review" class="rounded-xl px-3.5 py-2 text-xs font-bold ${room.allowStudentReview ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700'}">
+                  ${room.allowStudentReview ? '👁 Đã mở kết quả trên ĐT' : '🔒 Mở kết quả cho học sinh'}
+                </button>
+                <button data-open-review="${esc(room.roomCode)}" class="ml-auto rounded-xl bg-tce-deep px-4 py-2 text-xs font-bold text-amber-300">🎯 Vào Chế độ Chữa bài</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div class="border-b border-slate-200 px-5 py-3 text-sm font-bold text-slate-900">Học sinh đang kết nối (${participants.length})</div>
+            ${participants.length === 0 ? `
+              <div class="py-12 text-center text-sm text-slate-500">Đang chờ học sinh mở điện thoại (hoặc bấm <strong>"Mở tab thử ĐT"</strong> ở trên) và nhập mã <strong class="font-mono text-blue-700">${esc(room.roomCode)}</strong>...</div>
+            ` : `
+              <div class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-50 uppercase text-slate-500">
+                    <tr><th class="px-4 py-3">Học sinh</th><th class="px-4 py-3">Trạng thái</th><th class="px-4 py-3">Tiến độ</th><th class="px-4 py-3">Cảnh báo tab</th><th class="px-4 py-3">Điểm</th></tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    ${participants.map((p) => {
+                      const pct = p.totalQuestions ? Math.round((p.answeredCount / p.totalQuestions) * 100) : 0;
+                      const done = p.status === 'submitted' || p.status === 'force_submitted';
+                      return `
+                        <tr>
+                          <td class="px-4 py-3"><div class="font-bold text-slate-900">${esc(p.studentName)}</div><div class="font-mono text-slate-400">${esc(p.studentCode)}</div></td>
+                          <td class="px-4 py-3">${done ? '<span class="rounded-full bg-emerald-100 px-2.5 py-0.5 font-bold text-emerald-800">Đã nộp</span>' : `<span class="rounded-full bg-blue-100 px-2.5 py-0.5 font-bold text-blue-800">Đang câu ${p.currentQuestion}</span>`}</td>
+                          <td class="px-4 py-3"><div class="w-36"><div class="mb-1 flex justify-between font-bold"><span>${p.answeredCount}/${p.totalQuestions}</span><span>${pct}%</span></div><div class="h-2 rounded-full bg-slate-100"><div class="h-2 rounded-full ${done ? 'bg-emerald-500' : 'bg-blue-600'}" style="width:${pct}%"></div></div></div></td>
+                          <td class="px-4 py-3">${p.tabLeaveCount > 0 ? `<span class="rounded-full bg-rose-100 px-2 py-0.5 font-bold text-rose-700">⚠ ${p.tabLeaveCount} lần</span>` : '<span class="text-emerald-600">An toàn (0)</span>'}</td>
+                          <td class="px-4 py-3 font-extrabold">${done ? `${p.totalScore}/${p.totalMax} ${levelBadgeHtml(p.topikLevel)}` : '<span class="text-slate-400">—</span>'}</td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderReviewMode(data) {
+      const sessionMap = new Map();
+      data.rooms.forEach((r) => sessionMap.set(r.roomCode, { roomCode: r.roomCode, examId: r.examId, examTitle: r.examTitle, count: 0 }));
+      data.attempts.forEach((a) => {
+        const cur = sessionMap.get(a.roomCode);
+        if (cur) cur.count++;
+        else sessionMap.set(a.roomCode, { roomCode: a.roomCode, examId: a.examId, examTitle: a.examTitle, count: 1 });
+      });
+      const sessions = Array.from(sessionMap.values());
+      if (!sessionMap.has(state.reviewRoomCode) && sessions[0]) state.reviewRoomCode = sessions[0].roomCode;
+      const curSess = sessionMap.get(state.reviewRoomCode);
+      const exam = curSess ? data.exams.find((e) => e.id === curSess.examId) : null;
+      const liveRoom = data.rooms.find((r) => r.roomCode === state.reviewRoomCode);
+      const subs = data.attempts.filter((a) => a.roomCode === state.reviewRoomCode).sort((a, b) => b.totalScore - a.totalScore);
+
+      if (!exam) return `<div class="rounded-2xl bg-white p-10 text-center text-sm text-slate-400">Chưa có phiên thi nào để chữa bài.</div>`;
+
+      const analytics = exam.questions.map((q) => {
+        const counts = [0, 0, 0, 0];
+        const pickers = [[], [], [], []];
+        let ok = 0;
+        subs.forEach((s) => {
+          const p = s.answers[q.number];
+          if (p >= 0 && p <= 3) {
+            counts[p]++;
+            pickers[p].push(s.studentName);
+            if (p === q.correctOption) ok++;
+          }
+        });
+        const rate = subs.length ? Math.round((ok / subs.length) * 100) : 0;
+        return { q, counts, pickers, ok, wrong: subs.length - ok, rate, total: subs.length };
+      });
+
+      let filtered = analytics.slice();
+      if (state.reviewFilter === 'hardest') filtered.sort((a, b) => a.rate - b.rate || b.wrong - a.wrong);
+      else if (state.reviewFilter === 'listening') filtered = filtered.filter((x) => x.q.section === 'listening');
+      else if (state.reviewFilter === 'reading') filtered = filtered.filter((x) => x.q.section === 'reading');
+
+      if (!filtered.some((x) => x.q.number === state.reviewQNum) && filtered[0]) state.reviewQNum = filtered[0].q.number;
+      const activeA = filtered.find((x) => x.q.number === state.reviewQNum) || filtered[0];
+      const existingNote = (liveRoom && liveRoom.teacherNotes && liveRoom.teacherNotes[activeA.q.number]) ||
+        (subs[0] && subs[0].teacherNotesSnapshot && subs[0].teacherNotesSnapshot[activeA.q.number]) || '';
+
+      if (!subs.some((s) => s.id === state.reviewAttemptId) && subs[0]) state.reviewAttemptId = subs[0].id;
+      const activeSub = subs.find((s) => s.id === state.reviewAttemptId);
+
+      return `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-extrabold text-slate-900">Chế độ Chữa bài & Phân tích lỗi sai</h2>
+              <p class="text-sm text-slate-500">Chiếu câu sai nhiều nhất, phát lại audio nghe & đồng bộ ghi chú sang điện thoại học sinh</p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <select id="revSessionSel" class="max-w-xs rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold">
+                ${sessions.map((s) => `<option value="${esc(s.roomCode)}" ${s.roomCode === state.reviewRoomCode ? 'selected' : ''}>Phòng #${esc(s.roomCode)} · ${esc(s.examTitle)} (${s.count} bài)</option>`).join('')}
+              </select>
+              ${subs.length ? `<button data-action="export-room-excel" class="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700">⬇ Xuất Excel lớp</button>` : ''}
+            </div>
+          </div>
+
+          <div class="flex flex-wrap gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm">
+            <button data-rev-tab="projector" class="rounded-xl px-4 py-2 text-xs font-bold ${state.reviewTab === 'projector' ? 'bg-tce-deep text-white' : 'text-slate-600 hover:bg-slate-100'}">📽 Chữa bài chiếu trên lớp</button>
+            <button data-rev-tab="student" class="rounded-xl px-4 py-2 text-xs font-bold ${state.reviewTab === 'student' ? 'bg-tce-deep text-white' : 'text-slate-600 hover:bg-slate-100'}">👤 Chữa riêng từng học sinh (${subs.length})</button>
+            <button data-rev-tab="summary" class="rounded-xl px-4 py-2 text-xs font-bold ${state.reviewTab === 'summary' ? 'bg-tce-deep text-white' : 'text-slate-600 hover:bg-slate-100'}">📊 Biểu đồ & Xếp hạng</button>
+          </div>
+
+          ${state.reviewTab === 'projector' ? `
+            <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div class="flex max-h-[75vh] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-4">
+                <div class="grid grid-cols-2 gap-1.5 border-b border-slate-200 p-3">
+                  ${[['hardest','🔥 Sai nhiều nhất'],['all',`Tất cả (${analytics.length})`],['listening','Nghe'],['reading','Đọc']].map(([id, lb]) => `
+                    <button data-rev-filter="${id}" class="rounded-lg py-1.5 text-xs font-bold ${state.reviewFilter === id ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}">${lb}</button>
+                  `).join('')}
+                </div>
+                <div class="flex-1 space-y-1.5 overflow-y-auto p-2.5">
+                  ${filtered.map((item) => `
+                    <button data-rev-q="${item.q.number}" class="flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-left ${activeA.q.number === item.q.number ? 'border-blue-600 bg-blue-50' : 'border-slate-100 hover:bg-slate-50'}">
+                      <div class="min-w-0 pr-2">
+                        <div class="text-xs font-extrabold">Câu ${item.q.number} <span class="font-normal text-slate-500">(${item.q.section === 'listening' ? 'Nghe' : 'Đọc'})</span></div>
+                        <div class="font-kr truncate text-xs text-slate-600">${esc(item.q.prompt)}</div>
+                      </div>
+                      <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-extrabold ${item.rate < 50 ? 'bg-rose-100 text-rose-700' : item.rate < 80 ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'}">${item.rate}% đúng</span>
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div class="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm lg:col-span-8">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                  <div class="flex items-center gap-2">
+                    <span class="rounded-xl bg-tce-deep px-3 py-1 text-sm font-extrabold text-white">Câu ${activeA.q.number}</span>
+                    <span class="rounded-full bg-rose-100 px-3 py-1 text-xs font-bold text-rose-700">Đúng ${activeA.ok}/${activeA.total} (${activeA.rate}%)</span>
+                  </div>
+                  ${liveRoom ? `<button data-sync-phone-q="${activeA.q.number}" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">📡 Chiếu câu này lên ĐT học sinh</button>` : ''}
+                </div>
+
+                ${activeA.q.section === 'listening' ? `
+                  <div class="rounded-2xl border border-blue-200 bg-blue-50/70 p-4">
+                    <div class="mb-2 flex items-center justify-between">
+                      <span class="text-xs font-extrabold text-blue-800">SCRIPT HỘI THOẠI NGHE</span>
+                      <button data-speak-text="${esc(activeA.q.listeningScript || '')}" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">🔊 Phát lại đoạn nghe tiếng Hàn</button>
+                    </div>
+                    <p class="font-kr whitespace-pre-line text-sm text-slate-800">${esc(activeA.q.listeningScript || '')}</p>
+                  </div>
+                ` : ''}
+
+                ${activeA.q.passage ? `<div class="font-kr whitespace-pre-line rounded-2xl border border-slate-200 bg-slate-50 p-4 text-base text-slate-900">${esc(activeA.q.passage)}</div>` : ''}
+                <h3 class="font-kr text-lg font-extrabold text-slate-900">${esc(activeA.q.prompt)}</h3>
+
+                <div class="space-y-2.5">
+                  ${activeA.q.options.map((opt, idx) => {
+                    const isAns = idx === activeA.q.correctOption;
+                    const cnt = activeA.counts[idx];
+                    const pct = activeA.total ? Math.round((cnt / activeA.total) * 100) : 0;
+                    return `
+                      <div class="rounded-xl border-2 p-3 ${isAns ? 'border-emerald-500 bg-emerald-50/70' : cnt ? 'border-rose-200 bg-rose-50/30' : 'border-slate-200'}">
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="font-kr text-sm font-semibold">
+                            <span class="mr-2 inline-flex h-7 w-7 items-center justify-center rounded-lg font-sans font-extrabold ${isAns ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'}">${OPT_SYM[idx]}</span>
+                            ${esc(opt)} ${isAns ? '<span class="ml-2 rounded-full bg-emerald-600 px-2 py-0.5 font-sans text-[10px] font-bold text-white">ĐÁP ÁN ĐÚNG</span>' : ''}
+                          </div>
+                          <span class="shrink-0 text-xs font-extrabold">${cnt} em (${pct}%)</span>
+                        </div>
+                        <div class="mt-2 h-2 rounded-full bg-slate-200"><div class="h-2 rounded-full ${isAns ? 'bg-emerald-500' : 'bg-rose-400'}" style="width:${pct}%"></div></div>
+                        ${!isAns && activeA.pickers[idx].length ? `<div class="mt-1 text-[11px] text-rose-700"><strong>Chọn nhầm:</strong> ${esc(activeA.pickers[idx].join(', '))}</div>` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+
+                ${activeA.q.explanation ? `<div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950"><strong>✨ Giải thích chuẩn:</strong> ${esc(activeA.q.explanation)}</div>` : ''}
+
+                <div class="rounded-2xl border border-blue-200 bg-blue-50/50 p-4">
+                  <div class="mb-2 flex items-center justify-between">
+                    <span class="text-xs font-extrabold text-blue-900">Ghi chú chữa bài của giáo viên (đồng bộ sang ĐT học sinh)</span>
+                    <button data-save-note-q="${activeA.q.number}" class="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">💾 Lưu ghi chú</button>
+                  </div>
+                  <textarea id="revTeacherNote" rows="2" class="w-full rounded-xl border border-blue-200 bg-white px-3 py-2 text-sm" placeholder="Nhập mẹo làm bài, lưu ý ngữ pháp cho cả lớp...">${esc(existingNote)}</textarea>
+                </div>
+              </div>
+            </div>
+          ` : state.reviewTab === 'student' ? `
+            <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div class="space-y-1.5 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm lg:col-span-4">
+                ${subs.map((s) => `
+                  <button data-rev-att="${esc(s.id)}" class="flex w-full items-center justify-between rounded-xl border p-3 text-left ${activeSub && activeSub.id === s.id ? 'border-blue-600 bg-blue-50' : 'border-slate-100 hover:bg-slate-50'}">
+                    <div><div class="text-sm font-bold">${esc(s.studentName)}</div><div class="font-mono text-[11px] text-slate-400">${esc(s.studentCode)}</div></div>
+                    <div class="text-right"><div class="text-sm font-extrabold text-tce-deep">${s.totalScore}/${s.totalMax}</div>${levelBadgeHtml(s.topikLevel)}</div>
+                  </button>
+                `).join('')}
+              </div>
+              ${activeSub ? `
+                <div class="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-8">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+                    <div>
+                      <h3 class="text-lg font-extrabold">${esc(activeSub.studentName)} (${esc(activeSub.studentCode)})</h3>
+                      <div class="text-xs text-slate-500">Nghe: <strong>${activeSub.listeningScore}/${activeSub.listeningMax}</strong> · Đọc: <strong>${activeSub.readingScore}/${activeSub.readingMax}</strong> · Tổng: <strong class="text-blue-700">${activeSub.totalScore}/${activeSub.totalMax}</strong></div>
+                    </div>
+                    <label class="flex items-center gap-2 text-xs font-bold"><input id="revOnlyWrongChk" type="checkbox" ${state.reviewOnlyWrong ? 'checked' : ''} /> Chỉ hiện câu sai</label>
+                  </div>
+                  <div class="rounded-xl border border-amber-200 bg-amber-50 p-3.5">
+                    <div class="mb-1.5 flex items-center justify-between">
+                      <span class="text-xs font-extrabold text-amber-900">💬 Nhận xét riêng cho ${esc(activeSub.studentName)}</span>
+                      <button data-save-fb="${esc(activeSub.id)}" class="rounded-lg bg-amber-600 px-3 py-1 text-xs font-bold text-white">Lưu nhận xét</button>
+                    </div>
+                    <textarea id="revStuFb" rows="2" class="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm">${esc(activeSub.teacherFeedback || '')}</textarea>
+                  </div>
+                  <div class="max-h-[55vh] space-y-2 overflow-y-auto">
+                    ${exam.questions.filter((q) => !state.reviewOnlyWrong || activeSub.answers[q.number] !== q.correctOption).map((q) => {
+                      const p = activeSub.answers[q.number];
+                      const ok = p === q.correctOption;
+                      return `
+                        <div class="rounded-xl border p-3 text-xs ${ok ? 'border-emerald-200 bg-emerald-50/30' : 'border-rose-200 bg-rose-50/40'}">
+                          <div class="mb-1 flex justify-between font-bold">
+                            <span>Câu ${q.number} (${q.section === 'listening' ? 'Nghe' : 'Đọc'})</span>
+                            <span class="${ok ? 'text-emerald-700' : 'text-rose-700'}">${ok ? '✓ Đúng' : `✗ Chọn: ${p !== undefined ? OPT_SYM[p] : 'Trống'} → Đúng: ${OPT_SYM[q.correctOption]}`}</span>
+                          </div>
+                          <div class="font-kr font-semibold">${esc(q.prompt)}</div>
+                          ${q.explanation ? `<div class="mt-1 text-slate-600">${esc(q.explanation)}</div>` : ''}
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          ` : `
+            <div class="space-y-5">
+              <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h3 class="mb-3 text-sm font-bold">Biểu đồ điểm Nghe & Đọc theo từng học sinh</h3>
+                <div class="h-64"><canvas id="classSummaryChart"></canvas></div>
+              </div>
+              <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-50 uppercase text-slate-500"><tr><th class="px-4 py-3">Hạng</th><th class="px-4 py-3">Học sinh</th><th class="px-4 py-3">Nghe</th><th class="px-4 py-3">Đọc</th><th class="px-4 py-3">Tổng</th><th class="px-4 py-3">Xếp loại</th></tr></thead>
+                  <tbody class="divide-y divide-slate-100">
+                    ${subs.map((a, i) => `
+                      <tr>
+                        <td class="px-4 py-3 font-extrabold text-slate-400">#${i + 1}</td>
+                        <td class="px-4 py-3 font-bold">${esc(a.studentName)} <span class="font-mono font-normal text-slate-400">(${esc(a.studentCode)})</span></td>
+                        <td class="px-4 py-3 text-blue-700 font-bold">${a.listeningScore}/${a.listeningMax}</td>
+                        <td class="px-4 py-3 text-purple-700 font-bold">${a.readingScore}/${a.readingMax}</td>
+                        <td class="px-4 py-3 font-extrabold">${a.totalScore}/${a.totalMax}</td>
+                        <td class="px-4 py-3">${levelBadgeHtml(a.topikLevel)}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    function renderStudentsHistory(data) {
+      const list = data.students.filter((s) => {
+        if (state.stuClassFilter !== 'all' && s.classId !== state.stuClassFilter) return false;
+        const q = state.stuSearch.toLowerCase();
+        return !q || s.fullName.toLowerCase().includes(q) || s.studentCode.toLowerCase().includes(q);
+      });
+      const stu = data.students.find((s) => s.id === state.selectedStuId) || list[0];
+      const sAtts = stu ? data.attempts.filter((a) => a.studentId === stu.id || a.studentCode === stu.studentCode) : [];
+      const hi = sAtts.length ? Math.max(...sAtts.map((a) => a.totalScore)) : 0;
+      const avg = sAtts.length ? Math.round(sAtts.reduce((s, a) => s + a.totalScore, 0) / sAtts.length) : 0;
+
+      return `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-extrabold text-slate-900">Học sinh & Lịch sử điểm thi TOPIK I</h2>
+              <p class="text-sm text-slate-500">Theo dõi biểu đồ tiến bộ và lưu toàn bộ lịch sử bài thi của từng học sinh</p>
+            </div>
+            <div class="flex gap-2">
+              <button data-action="open-add-class" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold">+ Tạo lớp</button>
+              <button data-action="open-add-stu" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white">+ Thêm học sinh</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <div class="flex max-h-[75vh] flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-4">
+              <div class="space-y-2 border-b p-3">
+                <select id="stuClsSel" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold">
+                  <option value="all">Tất cả lớp (${data.students.length} HS)</option>
+                  ${data.classes.map((c) => `<option value="${esc(c.id)}" ${state.stuClassFilter === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+                </select>
+                <input id="stuSearchInp" value="${esc(state.stuSearch)}" placeholder="Tìm mã HS hoặc tên..." class="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs" />
+              </div>
+              <div class="flex-1 space-y-1.5 overflow-y-auto p-2.5">
+                ${list.map((s) => {
+                  const sa = data.attempts.filter((a) => a.studentId === s.id || a.studentCode === s.studentCode);
+                  return `
+                    <button data-pick-stu="${esc(s.id)}" class="flex w-full items-center justify-between rounded-xl border p-3 text-left ${stu && stu.id === s.id ? 'border-blue-600 bg-blue-50' : 'border-slate-100 hover:bg-slate-50'}">
+                      <div><div class="text-sm font-bold">${esc(s.fullName)}</div><div class="text-[11px] text-slate-500"><strong class="font-mono text-blue-700">${esc(s.studentCode)}</strong> · ${sa.length} lần thi</div></div>
+                      ${sa[0] ? `<span class="rounded-lg bg-slate-100 px-2 py-0.5 text-xs font-extrabold">${sa[0].totalScore}đ</span>` : ''}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            ${stu ? `
+              <div class="space-y-4 lg:col-span-8">
+                <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <span class="rounded bg-blue-100 px-2 py-0.5 font-mono text-xs font-extrabold text-blue-800">${esc(stu.studentCode)}</span>
+                      <h3 class="mt-1 text-xl font-extrabold">${esc(stu.fullName)}</h3>
+                      <div class="text-xs text-slate-500">Lớp: <strong>${esc(stu.className)}</strong></div>
+                    </div>
+                    ${sAtts.length ? `<button data-export-stu="${esc(stu.studentCode)}" class="rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-800">⬇ Xuất Excel điểm HS</button>` : ''}
+                  </div>
+                  <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div class="rounded-xl bg-slate-50 p-3"><div class="text-[11px] text-slate-500">Số lần thi</div><div class="text-2xl font-extrabold">${sAtts.length}</div></div>
+                    <div class="rounded-xl bg-blue-50 p-3"><div class="text-[11px] text-blue-700">Cao nhất</div><div class="text-2xl font-extrabold text-blue-900">${hi}</div></div>
+                    <div class="rounded-xl bg-indigo-50 p-3"><div class="text-[11px] text-indigo-700">Trung bình</div><div class="text-2xl font-extrabold text-indigo-900">${avg}</div></div>
+                    <div class="rounded-xl bg-amber-50 p-3"><div class="text-[11px] text-amber-800">Gần nhất</div><div class="mt-1">${sAtts[0] ? levelBadgeHtml(sAtts[0].topikLevel) : '—'}</div></div>
+                  </div>
+                </div>
+
+                ${sAtts.length ? `
+                  <div class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                    <h4 class="mb-3 text-sm font-bold">📈 Biểu đồ tiến bộ điểm thi thử</h4>
+                    <div class="h-56"><canvas id="studentHistoryChart"></canvas></div>
+                  </div>
+                ` : ''}
+
+                <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+                  <div class="border-b px-5 py-3 text-sm font-bold">Lịch sử các lần thi (${sAtts.length})</div>
+                  <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-50 uppercase text-slate-500"><tr><th class="px-4 py-2.5">Ngày</th><th class="px-4 py-2.5">Đề thi</th><th class="px-4 py-2.5">Nghe/Đọc</th><th class="px-4 py-2.5">Tổng</th><th class="px-4 py-2.5">Xếp loại</th><th class="px-4 py-2.5 text-right">Xem</th></tr></thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${sAtts.map((a) => `
+                        <tr>
+                          <td class="px-4 py-2.5 text-slate-500">${fmtDate(a.submittedAt)}</td>
+                          <td class="px-4 py-2.5 font-bold">${esc(a.examTitle)}</td>
+                          <td class="px-4 py-2.5">${a.listeningScore} / ${a.readingScore}</td>
+                          <td class="px-4 py-2.5 font-extrabold">${a.totalScore}/${a.totalMax}</td>
+                          <td class="px-4 py-2.5">${levelBadgeHtml(a.topikLevel)}</td>
+                          <td class="px-4 py-2.5 text-right"><button data-inspect-att="${esc(a.id)}" class="rounded-lg bg-blue-50 px-2.5 py-1 font-bold text-blue-700">Chỗ sai</button></td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderSettings() {
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(LS.fbConfig) || '{}'); } catch {}
+      return `
+        <div class="max-w-2xl space-y-5">
+          <h2 class="text-xl font-extrabold text-slate-900">Cài đặt Firebase Cloud & Dữ liệu</h2>
+          <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+            <p class="text-xs text-slate-600">Ứng dụng hiện đang chạy mượt với <strong>chế độ đồng bộ cục bộ đa tab</strong> kèm sẵn dữ liệu mẫu Thành Công Edu. Để học sinh thi từ điện thoại riêng qua 4G/Wi-Fi, dán thông số Firebase Web App của trung tâm tại đây:</p>
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <input id="fbApiKey" value="${esc(saved.apiKey || '')}" placeholder="apiKey" class="rounded-xl border px-3 py-2 font-mono text-xs" />
+              <input id="fbProjectId" value="${esc(saved.projectId || '')}" placeholder="projectId" class="rounded-xl border px-3 py-2 font-mono text-xs" />
+              <input id="fbAuthDomain" value="${esc(saved.authDomain || '')}" placeholder="authDomain" class="rounded-xl border px-3 py-2 font-mono text-xs" />
+              <input id="fbStorage" value="${esc(saved.storageBucket || '')}" placeholder="storageBucket" class="rounded-xl border px-3 py-2 font-mono text-xs" />
+            </div>
+            <div class="flex flex-wrap justify-between gap-2 pt-2">
+              <button data-action="reset-demo" class="rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-bold text-slate-600">↺ Khôi phục dữ liệu mẫu</button>
+              <button data-action="save-fb" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">💾 Lưu cấu hình Firebase</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAddClassModal() {
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div class="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 class="text-base font-extrabold">Tạo lớp học mới</h3>
+            <input id="newClsName" placeholder="VD: TOPIK I - K26 (Cấp tốc)" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+            <input id="newClsTeacher" value="Cô Nguyễn Minh Anh" placeholder="Giáo viên phụ trách" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm" />
+            <div class="flex justify-end gap-2">
+              <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
+              <button data-action="confirm-add-class" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">Lưu lớp</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAddStudentModal(data) {
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div class="w-full max-w-md space-y-3 rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 class="text-base font-extrabold">Thêm học sinh mới</h3>
+            <input id="newStuCode" placeholder="Mã HS (bỏ trống tự sinh VD: TCE009)" class="w-full rounded-xl border px-3 py-2 font-mono text-sm uppercase" />
+            <input id="newStuName" placeholder="Họ và tên học sinh *" class="w-full rounded-xl border px-3 py-2 text-sm" />
+            <select id="newStuCls" class="w-full rounded-xl border px-3 py-2 text-sm">
+              ${data.classes.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}
+            </select>
+            <div class="flex justify-end gap-2 pt-2">
+              <button data-action="close-modals" class="rounded-xl border px-4 py-2 text-xs font-bold">Hủy</button>
+              <button data-action="confirm-add-stu" class="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white">Thêm</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderInspectAttemptModal(data) {
+      const att = data.attempts.find((a) => a.id === state.inspectAttemptId);
+      if (!att) return '';
+      const ex = data.exams.find((e) => e.id === att.examId);
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <div class="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div class="tce-gradient flex items-center justify-between px-5 py-4 text-white">
+              <div><div class="text-xs text-amber-300">${fmtDate(att.submittedAt)}</div><h3 class="text-sm font-bold">${esc(att.studentName)} — ${esc(att.examTitle)}</h3></div>
+              <button data-action="close-modals" class="rounded-lg bg-white/15 px-3 py-1 text-xs font-bold">✕</button>
+            </div>
+            <div class="flex-1 space-y-2.5 overflow-y-auto p-5">
+              ${att.teacherFeedback ? `<div class="rounded-xl bg-amber-50 p-3 text-xs text-amber-900"><strong>Nhận xét GV:</strong> ${esc(att.teacherFeedback)}</div>` : ''}
+              ${ex ? ex.questions.map((q) => {
+                const p = att.answers[q.number];
+                const ok = p === q.correctOption;
+                return `<div class="rounded-xl border p-3 text-xs ${ok ? 'border-emerald-200 bg-emerald-50/30' : 'border-rose-200 bg-rose-50/40'}">
+                  <div class="mb-1 flex justify-between font-bold"><span>Câu ${q.number}</span><span class="${ok ? 'text-emerald-700' : 'text-rose-700'}">${ok ? '✓ Đúng' : `✗ Chọn ${p !== undefined ? OPT_SYM[p] : 'Trống'} → Đúng ${OPT_SYM[q.correctOption]}`}</span></div>
+                  <div class="font-kr font-semibold">${esc(q.prompt)}</div>
+                  ${!ok && q.explanation ? `<div class="mt-1 text-slate-600">${esc(q.explanation)}</div>` : ''}
+                </div>`;
+              }).join('') : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // STUDENT MOBILE PORTAL RENDERER
+    // =========================================================================
+    function renderStudentPortal(data) {
+      const room = state.studentRoomCode ? data.rooms.find((r) => r.roomCode === state.studentRoomCode) : null;
+      const exam = room ? data.exams.find((e) => e.id === room.examId) : null;
+      const pList = room ? (data.participantsMap[room.roomCode] || []) : [];
+      const me = state.studentAttemptId ? pList.find((p) => p.attemptId === state.studentAttemptId) : null;
+
+      // Active Room Experience
+      if (room && exam && me) {
+        const isDone = me.status === 'submitted' || me.status === 'force_submitted';
+
+        // 1. Waiting Room
+        if (room.status === 'waiting' && !isDone) {
+          return `
+            <div class="mx-auto flex min-h-screen max-w-md flex-col bg-slate-50">
+              <div class="tce-gradient flex items-center justify-between px-5 py-4 text-white">
+                <div><div class="text-[11px] font-bold text-amber-300">THÀNH CÔNG EDU</div><div class="text-sm font-extrabold">Phòng thi #${esc(room.roomCode)}</div></div>
+                <button data-action="leave-room" class="rounded-lg bg-white/15 px-3 py-1.5 text-xs font-bold">Rời phòng</button>
+              </div>
+              <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                <div class="mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-blue-100 text-3xl animate-pulse">⏳</div>
+                <h2 class="text-xl font-extrabold">Đã vào phòng thi thành công!</h2>
+                <p class="mt-2 text-sm text-slate-600">Giữ nguyên màn hình này — đề thi sẽ tự động mở khi giáo viên bấm <strong>Bắt đầu</strong> trên máy tính.</p>
+                <div class="mt-6 w-full space-y-2 rounded-2xl border bg-white p-4 text-left text-sm shadow-sm">
+                  <div class="flex justify-between"><span class="text-slate-500">Học sinh:</span><strong>${esc(me.studentName)} (${esc(me.studentCode)})</strong></div>
+                  <div class="flex justify-between"><span class="text-slate-500">Đề thi:</span><strong class="text-right text-blue-700">${esc(exam.title)}</strong></div>
+                  <div class="flex justify-between"><span class="text-slate-500">Thời gian:</span><strong>${room.durationMinutes} phút · ${exam.questions.length} câu</strong></div>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        // 2. Post-Exam Result & Live Review on Mobile Phone
+        if (isDone || room.status === 'ended' || room.status === 'reviewing') {
+          const revQs = exam.questions.filter((q) => {
+            const ok = me.answers[q.number] === q.correctOption;
+            if (state.studentReviewFilter === 'wrong') return !ok;
+            if (state.studentReviewFilter === 'listening') return q.section === 'listening';
+            if (state.studentReviewFilter === 'reading') return q.section === 'reading';
+            return true;
+          });
+          const wrongCnt = exam.questions.filter((q) => me.answers[q.number] !== q.correctOption).length;
+
+          return `
+            <div class="mx-auto min-h-screen max-w-lg bg-slate-50 pb-12">
+              <div class="tce-gradient sticky top-0 z-20 flex items-center justify-between px-4 py-3 text-white shadow">
+                <div><div class="text-[11px] font-bold text-amber-300">KẾT QUẢ & CHỮA BÀI · #${esc(room.roomCode)}</div><div class="text-sm font-bold">${esc(me.studentName)}</div></div>
+                <button data-action="leave-room" class="rounded-lg bg-white/15 px-3 py-1.5 text-xs font-bold">Thoát</button>
+              </div>
+              ${!room.allowStudentReview ? `
+                <div class="p-8 text-center">
+                  <div class="mx-auto mt-10 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100 text-3xl">✅</div>
+                  <h2 class="mt-4 text-xl font-extrabold">Đã nộp bài thành công!</h2>
+                  <p class="mt-2 text-sm text-slate-600">Chờ giáo viên bấm <strong>Mở kết quả</strong> trên máy tính để xem điểm TOPIK I và cùng chữa bài!</p>
+                </div>
+              ` : `
+                <div class="space-y-4 p-4">
+                  <div class="rounded-2xl border bg-white p-5 shadow-sm">
+                    <div class="flex items-center justify-between">
+                      <div><div class="text-xs font-bold text-slate-400">TỔNG ĐIỂM TOPIK I</div><div class="mt-1 text-4xl font-extrabold text-tce-deep">${me.totalScore || 0}<span class="text-sm text-slate-400">/${me.totalMax || 200}</span></div></div>
+                      ${levelBadgeHtml(me.topikLevel)}
+                    </div>
+                    <div class="mt-4 grid grid-cols-2 gap-3">
+                      <div class="rounded-xl bg-blue-50 p-3"><div class="text-xs font-bold text-blue-700">Nghe (듣기)</div><div class="text-lg font-extrabold text-blue-900">${me.listeningScore || 0}/${me.listeningMax || 100}đ</div></div>
+                      <div class="rounded-xl bg-purple-50 p-3"><div class="text-xs font-bold text-purple-700">Đọc (읽기)</div><div class="text-lg font-extrabold text-purple-900">${me.readingScore || 0}/${me.readingMax || 100}đ</div></div>
+                    </div>
+                    ${me.teacherFeedback ? `<div class="mt-3 rounded-xl bg-amber-50 p-3 text-xs text-amber-950"><strong>💬 Nhận xét giáo viên:</strong> ${esc(me.teacherFeedback)}</div>` : ''}
+                  </div>
+
+                  ${room.activeReviewQuestion ? `<div class="rounded-xl bg-blue-600 px-4 py-3 text-xs font-bold text-white shadow">✨ Giáo viên đang chiếu chữa Câu ${room.activeReviewQuestion} trên lớp!</div>` : ''}
+
+                  <div class="flex gap-1.5 overflow-x-auto">
+                    ${[['wrong',`Câu sai (${wrongCnt})`],['all',`Tất cả (${exam.questions.length})`],['listening','Nghe'],['reading','Đọc']].map(([id, lb]) => `
+                      <button data-stu-rev-filter="${id}" class="shrink-0 rounded-full px-3.5 py-1.5 text-xs font-bold ${state.studentReviewFilter === id ? 'bg-tce-deep text-white' : 'bg-white text-slate-600 shadow-sm'}">${lb}</button>
+                    `).join('')}
+                  </div>
+
+                  <div class="space-y-3">
+                    ${revQs.map((q) => {
+                      const p = me.answers[q.number];
+                      const ok = p === q.correctOption;
+                      const note = room.teacherNotes && room.teacherNotes[q.number];
+                      return `
+                        <div class="rounded-2xl border bg-white p-4 shadow-sm ${room.activeReviewQuestion === q.number ? 'border-blue-500 ring-2 ring-blue-300' : ok ? 'border-emerald-200' : 'border-rose-200'}">
+                          <div class="mb-2 flex justify-between text-xs font-extrabold">
+                            <span class="rounded px-2 py-0.5 text-white ${ok ? 'bg-emerald-600' : 'bg-rose-600'}">Câu ${q.number}</span>
+                            <span class="${ok ? 'text-emerald-600' : 'text-rose-600'}">${ok ? '✓ Đúng' : `✗ Bạn chọn ${p !== undefined ? OPT_SYM[p] : 'Trống'}`}</span>
+                          </div>
+                          ${q.passage ? `<div class="font-kr mb-2 whitespace-pre-line rounded-xl bg-slate-50 p-3 text-sm">${esc(q.passage)}</div>` : ''}
+                          ${q.listeningScript ? `<div class="mb-2 rounded-xl bg-blue-50 p-3 text-xs"><div class="mb-1 flex justify-between font-bold text-blue-800"><span>Script nghe</span><button data-speak-text="${esc(q.listeningScript)}" class="rounded bg-blue-600 px-2 py-0.5 text-white">🔊 Nghe lại</button></div><div class="font-kr whitespace-pre-line">${esc(q.listeningScript)}</div></div>` : ''}
+                          <p class="font-kr mb-2 text-sm font-bold">${esc(q.prompt)}</p>
+                          <div class="space-y-1.5">
+                            ${q.options.map((opt, idx) => `
+                              <div class="font-kr rounded-xl border px-3 py-2 text-sm ${idx === q.correctOption ? 'border-emerald-500 bg-emerald-50 font-bold text-emerald-900' : idx === p ? 'border-rose-400 bg-rose-50 text-rose-800 line-through' : 'border-slate-200'}">
+                                <span class="mr-2 font-sans font-bold">${OPT_SYM[idx]}</span>${esc(opt)}
+                              </div>
+                            `).join('')}
+                          </div>
+                          ${q.explanation ? `<div class="mt-2.5 rounded-xl bg-amber-50 p-3 text-xs text-amber-950"><strong>Giải thích:</strong> ${esc(q.explanation)}</div>` : ''}
+                          ${note ? `<div class="mt-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-xs text-blue-950"><strong>Ghi chú GV chữa trên lớp:</strong> ${esc(note)}</div>` : ''}
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              `}
+            </div>
+          `;
+        }
+
+        // 3. Active Mobile Exam Taking Screen
+        const q = exam.questions[state.studentQIdx] || exam.questions[0];
+        const ansCount = Object.keys(me.answers || {}).length;
+        const rem = getRemainingSeconds(room);
+
+        return `
+          <div class="mx-auto flex min-h-screen max-w-lg flex-col bg-slate-50 pb-20">
+            ${room.status === 'paused' ? `<div class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/85 p-6 text-center text-white backdrop-blur"><div class="text-5xl">⏸</div><h3 class="mt-3 text-xl font-extrabold">Giáo viên đang tạm dừng phòng thi</h3><p class="mt-2 text-sm text-slate-300">Thời gian được giữ nguyên cho đến khi giáo viên bấm Tiếp tục.</p></div>` : ''}
+
+            <div class="tce-gradient sticky top-0 z-20 px-4 py-3 text-white shadow">
+              <div class="flex items-center justify-between gap-2">
+                <span id="studentExamTimer" class="font-mono text-lg font-extrabold text-amber-300">${fmtSec(rem)}</span>
+                <span class="text-xs font-bold">${ansCount}/${exam.questions.length} câu</span>
+                <div class="flex gap-1.5">
+                  <button data-action="toggle-grid" class="rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-bold">Phiếu câu</button>
+                  <button data-action="student-submit" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950">Nộp bài</button>
+                </div>
+              </div>
+              <div class="mt-2 h-1.5 rounded-full bg-white/20"><div class="h-1.5 rounded-full bg-amber-400" style="width:${Math.round((ansCount / exam.questions.length) * 100)}%"></div></div>
+            </div>
+
+            ${state.studentTabWarn ? `<div class="mx-4 mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">⚠ Cảnh báo: Hệ thống đã báo về máy tính giáo viên bạn vừa rời màn hình thi (${me.tabLeaveCount} lần).</div>` : ''}
+
+            <div class="flex-1 space-y-4 p-4">
+              <div class="flex items-center justify-between">
+                <span class="rounded-full px-3 py-1 text-xs font-extrabold ${q.section === 'listening' ? 'bg-blue-100 text-blue-800' : 'bg-purple-100 text-purple-800'}">
+                  Câu ${q.number} · ${q.section === 'listening' ? '🎧 듣기 Nghe' : '📖 읽기 Đọc'}
+                </span>
+                <span class="rounded-lg bg-slate-200 px-2.5 py-1 text-xs font-bold">${q.points} điểm</span>
+              </div>
+
+              ${q.groupInstruction ? `<div class="font-kr rounded-xl bg-slate-200/60 px-3.5 py-2 text-xs font-semibold text-slate-700">${esc(q.groupInstruction)}</div>` : ''}
+
+              ${q.section === 'listening' ? `
+                <div class="flex items-center justify-between rounded-2xl border border-blue-200 bg-blue-50 p-3.5">
+                  <span class="text-xs font-bold text-blue-900">${room.allowStudentAudio ? `Nghe câu ${q.number}` : '🔊 Nghe theo loa chung trên lớp'}</span>
+                  ${room.allowStudentAudio ? `<button data-speak-text="${esc(q.listeningScript || '')}" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow">🔊 Phát audio</button>` : ''}
+                </div>
+              ` : ''}
+
+              ${q.passage ? `<div class="font-kr whitespace-pre-line rounded-2xl border bg-white p-4 text-[15px] leading-relaxed shadow-sm">${esc(q.passage)}</div>` : ''}
+
+              <h3 class="font-kr text-base font-bold text-slate-900">${esc(q.prompt)}</h3>
+
+              <div class="space-y-2.5">
+                ${q.options.map((opt, idx) => {
+                  const sel = me.answers[q.number] === idx;
+                  return `
+                    <button data-pick-opt="${idx}" data-q-num="${q.number}" class="flex w-full items-center gap-3 rounded-2xl border-2 px-4 py-3.5 text-left transition ${sel ? 'border-blue-600 bg-blue-50 shadow-sm' : 'border-slate-200 bg-white'}">
+                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-base font-extrabold ${sel ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[idx]}</span>
+                      <span class="font-kr text-[15px] font-medium">${esc(opt)}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <div class="fixed bottom-0 left-0 right-0 z-20 mx-auto flex max-w-lg items-center justify-between border-t bg-white px-4 py-3">
+              <button data-stu-nav="-1" ${state.studentQIdx === 0 ? 'disabled' : ''} class="rounded-xl border px-4 py-2.5 text-sm font-bold disabled:opacity-40">← Trước</button>
+              <span class="text-xs font-bold text-slate-500">${state.studentQIdx + 1}/${exam.questions.length}</span>
+              ${state.studentQIdx < exam.questions.length - 1
+                ? `<button data-stu-nav="1" class="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white">Tiếp →</button>`
+                : `<button data-action="student-submit" class="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white">Nộp bài ✓</button>`}
+            </div>
+
+            ${state.studentShowGrid ? `
+              <div class="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60">
+                <div class="max-h-[75vh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-white p-5">
+                  <div class="mb-4 flex items-center justify-between"><h4 class="font-extrabold">Phiếu câu hỏi (${ansCount}/${exam.questions.length})</h4><button data-action="toggle-grid" class="rounded-lg bg-slate-100 px-3 py-1 text-xs font-bold">Đóng</button></div>
+                  <div class="grid grid-cols-6 gap-2">
+                    ${exam.questions.map((item, i) => `
+                      <button data-stu-jump="${i}" class="flex h-11 flex-col items-center justify-center rounded-xl border text-xs font-bold ${i === state.studentQIdx ? 'border-blue-600 bg-blue-600 text-white' : me.answers[item.number] !== undefined ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50'}">
+                        <span>${item.number}</span>${me.answers[item.number] !== undefined ? `<span class="text-[10px]">${OPT_SYM[me.answers[item.number]]}</span>` : ''}
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }
+
+      // Entry Screen (Join Room or Personal History)
+      const eligible = room && room.classId !== 'all' ? data.students.filter((s) => s.classId === room.classId) : data.students;
+      const filteredEligible = eligible.filter((s) => !state.studentSearchText || s.fullName.toLowerCase().includes(state.studentSearchText.toLowerCase()) || s.studentCode.toLowerCase().includes(state.studentSearchText.toLowerCase()));
+      const myHist = data.attempts.filter((a) => a.studentCode.toUpperCase() === state.studentHistoryCode.trim().toUpperCase());
+
+      return `
+        <div class="mx-auto min-h-screen max-w-lg bg-slate-50 pb-10">
+          <div class="tce-gradient px-5 pb-6 pt-5 text-white">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-3">
+                <img src="./logo.jpg" onerror="this.style.display='none'" alt="TCE" class="h-10 w-10 rounded-xl bg-white object-contain p-1" />
+                <div><div class="text-[11px] font-bold text-amber-300">THÀNH CÔNG EDU</div><div class="text-base font-extrabold">Cổng Thi Thử TOPIK I</div></div>
+              </div>
+              <button data-action="go-home" class="rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold">Trang chủ</button>
+            </div>
+            <div class="mt-5 grid grid-cols-2 gap-2 rounded-xl bg-white/10 p-1">
+              <button data-stu-tab="join" class="rounded-lg py-2 text-xs font-bold ${state.studentPortalTab === 'join' ? 'bg-white text-tce-deep shadow' : 'text-blue-100'}">📱 Vào phòng thi</button>
+              <button data-stu-tab="history" class="rounded-lg py-2 text-xs font-bold ${state.studentPortalTab === 'history' ? 'bg-white text-tce-deep shadow' : 'text-blue-100'}">📈 Lịch sử điểm của tôi</button>
+            </div>
+          </div>
+
+          <div class="p-4 space-y-4">
+            ${state.studentPortalTab === 'join' ? `
+              <div class="rounded-2xl border bg-white p-5 shadow-sm">
+                <label class="mb-1.5 block text-xs font-bold uppercase text-slate-500">Bước 1 · Nhập Mã phòng thi (6 số)</label>
+                <div class="flex gap-2">
+                  <input id="stuRoomInput" value="${esc(state.studentRoomInput)}" placeholder="VD: 482910" class="w-full rounded-xl border-2 border-slate-200 px-4 py-3 font-mono text-xl font-extrabold tracking-widest" />
+                  <button data-action="find-room" class="shrink-0 rounded-xl bg-blue-600 px-5 text-sm font-bold text-white">Tìm</button>
+                </div>
+                ${state.studentRoomCode && !room ? `<p class="mt-2 text-xs font-bold text-rose-600">Không tìm thấy phòng #${esc(state.studentRoomCode)}. Hãy bảo giáo viên mở phòng trước!</p>` : ''}
+              </div>
+
+              ${room && exam ? `
+                <div class="space-y-4 rounded-2xl border-2 border-blue-200 bg-white p-5 shadow-sm">
+                  <div class="rounded-xl bg-blue-50 p-3.5">
+                    <div class="text-[11px] font-bold text-blue-600">PHÒNG THI #${esc(room.roomCode)}</div>
+                    <div class="text-sm font-extrabold text-slate-900">${esc(exam.title)}</div>
+                    <div class="mt-1 text-xs text-slate-600">${esc(room.className)} · ${exam.questions.length} câu · ${room.durationMinutes} phút</div>
+                  </div>
+                  <div>
+                    <label class="mb-1.5 block text-xs font-bold uppercase text-slate-500">Bước 2 · Chọn tên / Mã học sinh của bạn</label>
+                    <input id="stuFindName" value="${esc(state.studentSearchText)}" placeholder="Gõ tên hoặc mã HS..." class="mb-2 w-full rounded-xl border px-3 py-2 text-sm" />
+                    <div class="max-h-52 space-y-1.5 overflow-y-auto rounded-xl border p-2">
+                      ${filteredEligible.map((s) => `
+                        <button data-stu-choose="${esc(s.id)}" class="flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm ${state.studentPickId === s.id ? 'bg-blue-600 font-bold text-white' : 'bg-slate-50 hover:bg-slate-100'}">
+                          <span>${esc(s.fullName)}</span><span class="font-mono text-xs opacity-75">${esc(s.studentCode)}</span>
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <button data-action="join-room-now" ${!state.studentPickId ? 'disabled' : ''} class="w-full rounded-xl bg-emerald-600 py-3.5 text-sm font-extrabold text-white shadow disabled:opacity-50">Vào phòng thi ngay →</button>
+                </div>
+              ` : ''}
+            ` : `
+              <div class="rounded-2xl border bg-white p-4 shadow-sm">
+                <label class="mb-1.5 block text-xs font-bold uppercase text-slate-500">Tra cứu lịch sử điểm theo Mã học sinh</label>
+                <div class="flex gap-2">
+                  <input id="stuHistCode" value="${esc(state.studentHistoryCode)}" class="w-full rounded-xl border px-3 py-2 font-mono text-sm font-bold uppercase" />
+                  <button data-action="lookup-hist" class="rounded-xl bg-tce-deep px-4 text-xs font-bold text-white">Xem</button>
+                </div>
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  ${data.students.slice(0, 6).map((s) => `<button data-quick-hist="${esc(s.studentCode)}" class="rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-semibold">${esc(s.studentCode)} · ${esc(s.fullName.split(' ').slice(-2).join(' '))}</button>`).join('')}
+                </div>
+              </div>
+              ${myHist.length ? `<div class="rounded-2xl border bg-white p-4 shadow-sm"><h3 class="mb-2 text-xs font-bold">Biểu đồ tiến bộ (${esc(myHist[0].studentName)})</h3><div class="h-44"><canvas id="mobileHistChart"></canvas></div></div>` : ''}
+              <div class="space-y-2.5">
+                ${myHist.map((a) => `
+                  <div class="rounded-2xl border bg-white p-4 shadow-sm">
+                    <div class="flex justify-between gap-2"><div class="text-sm font-bold">${esc(a.examTitle)}</div>${levelBadgeHtml(a.topikLevel)}</div>
+                    <div class="mt-1 text-[11px] text-slate-400">${fmtDate(a.submittedAt)}</div>
+                    <div class="mt-2 flex gap-4 text-xs"><span>Nghe: <strong>${a.listeningScore}</strong></span><span>Đọc: <strong>${a.readingScore}</strong></span><span class="text-blue-700">Tổng: <strong>${a.totalScore}/${a.totalMax}</strong></span></div>
+                    ${a.teacherFeedback ? `<div class="mt-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-900">💬 ${esc(a.teacherFeedback)}</div>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // RENDER & POST-RENDER (QR, CHARTS, EVENTS)
+    // =========================================================================
+    function render() {
+      destroyCharts();
+      const data = getData();
+      const root = document.getElementById('app');
+      if (state.mode === 'landing') root.innerHTML = renderLanding();
+      else if (state.mode === 'teacher') root.innerHTML = renderTeacherShell(data);
+      else root.innerHTML = renderStudentPortal(data);
+
+      // Post-render QR code
+      const qrCanvas = document.getElementById('roomQrCanvas');
+      if (qrCanvas && state.activeRoomCode && window.QRCode) {
+        const url = `${window.location.origin}${window.location.pathname}?room=${state.activeRoomCode}`;
+        QRCode.toCanvas(qrCanvas, url, { width: 112, margin: 1 }).catch(() => {});
+      }
+
+      // Post-render Charts
+      if (window.Chart) {
+        const classChartEl = document.getElementById('classSummaryChart');
+        if (classChartEl) {
+          const subs = data.attempts.filter((a) => a.roomCode === state.reviewRoomCode).sort((a, b) => b.totalScore - a.totalScore);
+          activeCharts.push(new Chart(classChartEl, {
+            type: 'bar',
+            data: {
+              labels: subs.map((s) => s.studentName.split(' ').slice(-2).join(' ')),
+              datasets: [
+                { label: 'Nghe (듣기)', data: subs.map((s) => s.listeningScore), backgroundColor: '#1d4ed8', borderRadius: 6 },
+                { label: 'Đọc (읽기)', data: subs.map((s) => s.readingScore), backgroundColor: '#7c3aed', borderRadius: 6 },
+              ],
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, max: 100 } } },
+          }));
+        }
+
+        const stuChartEl = document.getElementById('studentHistoryChart');
+        if (stuChartEl) {
+          const stu = data.students.find((s) => s.id === state.selectedStuId) || data.students[0];
+          const atts = stu ? data.attempts.filter((a) => a.studentId === stu.id || a.studentCode === stu.studentCode).slice().reverse() : [];
+          activeCharts.push(new Chart(stuChartEl, {
+            type: 'line',
+            data: {
+              labels: atts.map((a, i) => `Đợt ${i + 1} (${fmtShortDate(a.submittedAt)})`),
+              datasets: [
+                { label: 'Tổng điểm', data: atts.map((a) => a.totalScore), borderColor: '#1d4ed8', backgroundColor: '#1d4ed8', borderWidth: 3, tension: 0.25 },
+                { label: 'Nghe', data: atts.map((a) => a.listeningScore), borderColor: '#059669', borderWidth: 2, tension: 0.25 },
+                { label: 'Đọc', data: atts.map((a) => a.readingScore), borderColor: '#7c3aed', borderWidth: 2, tension: 0.25 },
+              ],
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, max: 200 } } },
+          }));
+        }
+
+        const mobChartEl = document.getElementById('mobileHistChart');
+        if (mobChartEl) {
+          const atts = data.attempts.filter((a) => a.studentCode.toUpperCase() === state.studentHistoryCode.trim().toUpperCase()).slice().reverse();
+          activeCharts.push(new Chart(mobChartEl, {
+            type: 'line',
+            data: {
+              labels: atts.map((a, i) => `L${i + 1} (${fmtShortDate(a.submittedAt)})`),
+              datasets: [{ label: 'Tổng điểm', data: atts.map((a) => a.totalScore), borderColor: '#1d4ed8', borderWidth: 3, tension: 0.25 }],
+            },
+            options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true, max: 200 } } },
+          }));
+        }
+      }
+
+      bindInputs();
+    }
+
+    function syncEditingQuestionFromDom() {
+      if (!state.editingExam) return;
+      const ex = state.editingExam;
+      const t = document.getElementById('ebTitle'); if (t) ex.title = t.value;
+      const c = document.getElementById('ebCode'); if (c) ex.code = c.value;
+      const d = document.getElementById('ebDur'); if (d) ex.durationMinutes = Number(d.value) || 100;
+      const q = ex.questions[state.editingQIdx];
+      if (!q) return;
+      const sec = document.getElementById('qSec'); if (sec) q.section = sec.value;
+      const pts = document.getElementById('qPts'); if (pts) q.points = Number(pts.value) || 3;
+      const pass = document.getElementById('qPassage');
+      if (pass) {
+        if (q.section === 'listening') q.listeningScript = pass.value;
+        else q.passage = pass.value;
+      }
+      const pr = document.getElementById('qPrompt'); if (pr) q.prompt = pr.value;
+      const exp = document.getElementById('qExp'); if (exp) q.explanation = exp.value;
+      document.querySelectorAll('[data-q-opt]').forEach((inp) => {
+        q.options[Number(inp.dataset.qOpt)] = inp.value;
+      });
+    }
+
+    function bindInputs() {
+      const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+      bind('examSearchInput', 'input', (e) => { state.examSearch = e.target.value; render(); });
+      bind('stuSearchInp', 'input', (e) => { state.stuSearch = e.target.value; render(); });
+      bind('stuClsSel', 'change', (e) => { state.stuClassFilter = e.target.value; render(); });
+      bind('revSessionSel', 'change', (e) => { state.reviewRoomCode = e.target.value; state.reviewQNum = null; render(); });
+      bind('revOnlyWrongChk', 'change', (e) => { state.reviewOnlyWrong = e.target.checked; render(); });
+      bind('stuRoomInput', 'input', (e) => { state.studentRoomInput = e.target.value; });
+      bind('stuFindName', 'input', (e) => { state.studentSearchText = e.target.value; render(); });
+      bind('stuHistCode', 'input', (e) => { state.studentHistoryCode = e.target.value; });
+      bind('qSec', 'change', () => { syncEditingQuestionFromDom(); render(); });
+
+      // File Importers inside Exam Builder
+      bind('impExcel', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        syncEditingQuestionFromDom();
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+        const qs = rows.map((r, i) => {
+          const num = Number(r.SoCau || r.Cau || i + 1);
+          const sVal = String(r.PhanThi || r.Section || '').toLowerCase();
+          const sec = (sVal.includes('doc') || sVal.includes('đọc') || sVal.includes('read') || num >= 31) && !sVal.includes('nghe') ? 'reading' : 'listening';
+          return {
+            number: num, section: sec, groupInstruction: String(r.HuongDanNhom || ''),
+            passage: sec === 'reading' ? String(r.DoanVan_ScriptNghe || r.DoanVan || '') : undefined,
+            listeningScript: sec === 'listening' ? String(r.DoanVan_ScriptNghe || r.ScriptNghe || '') : undefined,
+            prompt: String(r.CauHoi || `Câu ${num}`),
+            options: [String(r.DapAn1 || '①'), String(r.DapAn2 || '②'), String(r.DapAn3 || '③'), String(r.DapAn4 || '④')],
+            correctOption: parseCorrectOpt(r.DapAnDung), points: Number(r.Diem) || 3,
+            explanation: String(r.GiaiThich || ''),
+          };
+        }).filter((x) => x.prompt);
+        if (qs.length) {
+          state.editingExam.questions = qs;
+          state.editingExam.sourceType = 'excel';
+          if (!state.editingExam.title) state.editingExam.title = file.name.replace(/\.[^.]+$/, '');
+          state.editingQIdx = 0;
+          state.builderFeedback = `✓ Đã nhập thành công ${qs.length} câu từ Excel "${file.name}"!`;
+        } else state.builderFeedback = 'Không tìm thấy câu hợp lệ trong Excel. Hãy dùng đúng file Excel mẫu.';
+        render();
+      });
+
+      bind('impWord', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        syncEditingQuestionFromDom();
+        const res = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() });
+        const qs = parseTextToQuestions(res.value);
+        if (qs.length) {
+          state.editingExam.questions = qs; state.editingExam.sourceType = 'word';
+          if (!state.editingExam.title) state.editingExam.title = file.name.replace(/\.[^.]+$/, '');
+          state.editingQIdx = 0;
+          state.builderFeedback = `✓ Đã tách tự động ${qs.length} câu hỏi từ Word "${file.name}"!`;
+        } else state.builderFeedback = 'Chưa nhận diện được cấu trúc số câu từ Word. Bạn có thể kiểm tra lại hoặc dùng Excel mẫu.';
+        render();
+      });
+
+      bind('impPdf', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        syncEditingQuestionFromDom();
+        try {
+          if (window.pdfjsLib) {
+            pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+            const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+            const texts = [];
+            for (let p = 1; p <= pdf.numPages; p++) {
+              const page = await pdf.getPage(p);
+              const content = await page.getTextContent();
+              texts.push(content.items.map((it) => it.str || '').join(' '));
+            }
+            const qs = parseTextToQuestions(texts.join('\n'));
+            state.editingExam.sourceType = 'pdf';
+            if (!state.editingExam.title) state.editingExam.title = file.name.replace(/\.[^.]+$/, '');
+            if (qs.length) {
+              state.editingExam.questions = qs;
+              state.editingQIdx = 0;
+              state.builderFeedback = `✓ Đã đọc và tách ${qs.length} câu từ file PDF "${file.name}"!`;
+            } else {
+              state.builderFeedback = `Đã nhận file PDF "${file.name}" (dạng scan). Bạn có thể bấm "Tạo khung 70 câu chuẩn" để nhập nhanh đáp án!`;
+            }
+          }
+        } catch {
+          state.builderFeedback = 'Không thể tự tách chữ từ file PDF này. Hãy dùng "Tạo khung 70 câu chuẩn" hoặc file Excel mẫu.';
+        }
+        render();
+      });
+
+      bind('impAudio', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        syncEditingQuestionFromDom();
+        state.editingExam.listeningAudioUrl = await saveMediaFile(file);
+        state.editingExam.listeningAudioName = file.name;
+        state.builderFeedback = `✓ Đã gắn file nghe "${file.name}" vào đề thi.`;
+        render();
+      });
+    }
+
+    // =========================================================================
+    // GLOBAL CLICK DELEGATION
+    // =========================================================================
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
+      if (!btn) return;
+      const d = btn.dataset;
+      const data = getData();
+
+      if (d.action === 'enter-teacher') { state.mode = 'teacher'; render(); return; }
+      if (d.action === 'enter-student') { state.mode = 'student'; render(); return; }
+      if (d.action === 'go-home') { state.mode = 'landing'; state.studentAttemptId = null; render(); return; }
+      if (d.teacherTab) { state.teacherTab = d.teacherTab; render(); return; }
+
+      // Exam Bank & Builder
+      if (d.action === 'new-exam') {
+        state.teacherTab = 'exams';
+        state.editingExam = {
+          id: genId('exam'), code: 'TCE-T1-' + Math.floor(100 + Math.random() * 900),
+          title: '', description: '', durationMinutes: 100, sourceType: 'manual',
+          questions: [{ number: 1, section: 'listening', prompt: 'Câu 1 (Nghe)', listeningScript: '', options: ['', '', '', ''], correctOption: 0, points: 3, explanation: '' }],
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        };
+        state.editingQIdx = 0; state.builderFeedback = '';
+        render(); return;
+      }
+      if (d.editExam) {
+        const found = data.exams.find((x) => x.id === d.editExam);
+        if (found) { state.editingExam = JSON.parse(JSON.stringify(found)); state.editingQIdx = 0; state.builderFeedback = ''; render(); }
+        return;
+      }
+      if (d.deleteExam) {
+        if (!confirm('Xóa đề thi này?')) return;
+        writeStore(LS.exams, data.exams.filter((x) => x.id !== d.deleteExam));
+        render(); return;
+      }
+      if (d.startExam) {
+        const ex = data.exams.find((x) => x.id === d.startExam);
+        state.createExamId = d.startExam;
+        if (ex) state.createDuration = ex.durationMinutes;
+        state.activeRoomCode = null;
+        state.teacherTab = 'room';
+        render(); return;
+      }
+      if (d.action === 'close-exam-modal') { state.editingExam = null; render(); return; }
+      if (d.action === 'dl-excel-tpl') { downloadExcelTemplate(); return; }
+      if (d.action === 'gen-70') {
+        syncEditingQuestionFromDom();
+        state.editingExam.questions = buildFull70Questions();
+        state.editingExam.durationMinutes = 100;
+        state.editingQIdx = 0;
+        state.builderFeedback = '✓ Đã tạo bộ khung chuẩn 70 câu TOPIK I (Nghe 100đ + Đọc 100đ)!';
+        render(); return;
+      }
+      if (d.selectQ !== undefined) { syncEditingQuestionFromDom(); state.editingQIdx = Number(d.selectQ); render(); return; }
+      if (d.addQ) {
+        syncEditingQuestionFromDom();
+        const qs = state.editingExam.questions;
+        const n = qs.length ? Math.max(...qs.map((x) => x.number)) + 1 : 1;
+        qs.push({ number: n, section: d.addQ, prompt: `Câu ${n}`, options: ['', '', '', ''], correctOption: 0, points: 3, explanation: '' });
+        state.editingQIdx = qs.length - 1;
+        render(); return;
+      }
+      if (d.setCorrect !== undefined) { syncEditingQuestionFromDom(); state.editingExam.questions[state.editingQIdx].correctOption = Number(d.setCorrect); render(); return; }
+      if (d.action === 'del-current-q') {
+        if (state.editingExam.questions.length <= 1) return;
+        state.editingExam.questions.splice(state.editingQIdx, 1);
+        state.editingQIdx = Math.max(0, state.editingQIdx - 1);
+        render(); return;
+      }
+      if (d.action === 'save-exam') {
+        syncEditingQuestionFromDom();
+        if (!state.editingExam.title.trim()) { state.builderFeedback = 'Vui lòng nhập tên đề thi!'; render(); return; }
+        state.editingExam.updatedAt = new Date().toISOString();
+        const exams = data.exams;
+        const idx = exams.findIndex((x) => x.id === state.editingExam.id);
+        if (idx >= 0) exams[idx] = state.editingExam; else exams.unshift(state.editingExam);
+        writeStore(LS.exams, exams);
+        state.editingExam = null;
+        render(); return;
+      }
+
+      // Live Room Control
+      if (d.action === 'create-room') {
+        const exId = document.getElementById('crExam').value;
+        const clsId = document.getElementById('crClass').value;
+        const dur = Math.max(5, Number(document.getElementById('crDur').value) || 20);
+        const allowAudio = document.getElementById('crAudio').checked;
+        const ex = data.exams.find((x) => x.id === exId);
+        const cls = data.classes.find((c) => c.id === clsId);
+        if (!ex) return;
+        const code = String(Math.floor(100000 + Math.random() * 900000));
+        const room = {
+          roomCode: code, examId: ex.id, examTitle: ex.title,
+          classId: cls ? cls.id : 'all', className: cls ? cls.name : 'Tất cả học sinh',
+          status: 'waiting', durationMinutes: dur, remainingSeconds: dur * 60,
+          timerStartedAt: null, allowStudentReview: false, allowStudentAudio: allowAudio,
+          activeReviewQuestion: null, teacherNotes: {}, createdAt: new Date().toISOString(),
+        };
+        const rooms = data.rooms;
+        rooms.unshift(room);
+        writeStore(LS.rooms, rooms);
+        state.activeRoomCode = code;
+        render(); return;
+      }
+      if (d.selectRoom !== undefined) { state.activeRoomCode = d.selectRoom || null; render(); return; }
+      if (d.openReview) { state.reviewRoomCode = d.openReview; state.teacherTab = 'review'; render(); return; }
+      if (d.copyUrl) { navigator.clipboard && navigator.clipboard.writeText(d.copyUrl); btn.textContent = '✓ Đã copy!'; return; }
+      if (d.roomCmd) {
+        const rooms = data.rooms;
+        const room = rooms.find((r) => r.roomCode === state.activeRoomCode);
+        if (!room) return;
+        const exam = data.exams.find((x) => x.id === room.examId);
+        if (d.roomCmd === 'start' || d.roomCmd === 'resume') { room.status = 'running'; room.timerStartedAt = new Date().toISOString(); }
+        else if (d.roomCmd === 'pause') { room.remainingSeconds = getRemainingSeconds(room); room.status = 'paused'; room.timerStartedAt = null; }
+        else if (d.roomCmd === 'add5') { room.remainingSeconds = (room.remainingSeconds || 0) + 300; }
+        else if (d.roomCmd === 'toggle-review') { room.allowStudentReview = !room.allowStudentReview; }
+        else if (d.roomCmd === 'force-all' && exam) {
+          if (!confirm('Thu bài đồng loạt toàn bộ học sinh?')) return;
+          const pList = data.participantsMap[room.roomCode] || [];
+          pList.forEach((p) => { if (p.status !== 'submitted' && p.status !== 'force_submitted') submitStudentAttempt(room, exam, p, true); });
+          room.status = 'ended'; room.timerStartedAt = null;
+        }
+        writeStore(LS.rooms, rooms);
+        render(); return;
+      }
+
+      // Review Mode
+      if (d.revTab) { state.reviewTab = d.revTab; render(); return; }
+      if (d.revFilter) { state.reviewFilter = d.revFilter; render(); return; }
+      if (d.revQ) { state.reviewQNum = Number(d.revQ); render(); return; }
+      if (d.revAtt) { state.reviewAttemptId = d.revAtt; render(); return; }
+      if (d.speakText !== undefined) { speakKorean(d.speakText); return; }
+      if (d.action === 'export-room-excel') {
+        const subs = data.attempts.filter((a) => a.roomCode === state.reviewRoomCode);
+        exportAttemptsExcel('KetQua_Phong_' + state.reviewRoomCode, subs); return;
+      }
+      if (d.saveNoteQ) {
+        const qn = Number(d.saveNoteQ);
+        const note = (document.getElementById('revTeacherNote') || {}).value || '';
+        const rooms = data.rooms;
+        const room = rooms.find((r) => r.roomCode === state.reviewRoomCode);
+        if (room) { room.teacherNotes = { ...(room.teacherNotes || {}), [qn]: note }; writeStore(LS.rooms, rooms); }
+        const atts = data.attempts;
+        atts.forEach((a) => { if (a.roomCode === state.reviewRoomCode) a.teacherNotesSnapshot = { ...(a.teacherNotesSnapshot || {}), [qn]: note }; });
+        writeStore(LS.attempts, atts);
+        btn.textContent = '✓ Đã lưu & đồng bộ!'; return;
+      }
+      if (d.syncPhoneQ) {
+        const rooms = data.rooms;
+        const room = rooms.find((r) => r.roomCode === state.reviewRoomCode);
+        if (room) {
+          room.status = 'reviewing'; room.allowStudentReview = true;
+          room.activeReviewQuestion = Number(d.syncPhoneQ);
+          writeStore(LS.rooms, rooms);
+          render();
+        }
+        return;
+      }
+      if (d.saveFb) {
+        const fb = (document.getElementById('revStuFb') || {}).value || '';
+        const atts = data.attempts;
+        const att = atts.find((a) => a.id === d.saveFb);
+        if (att) {
+          att.teacherFeedback = fb; writeStore(LS.attempts, atts);
+          const pMap = data.participantsMap;
+          const p = (pMap[att.roomCode] || []).find((x) => x.attemptId === att.id);
+          if (p) { p.teacherFeedback = fb; writeStore(LS.participants, pMap); }
+          btn.textContent = '✓ Đã gửi nhận xét!';
+        }
+        return;
+      }
+
+      // Students & History
+      if (d.pickStu) { state.selectedStuId = d.pickStu; render(); return; }
+      if (d.exportStu) {
+        const sa = data.attempts.filter((a) => a.studentCode === d.exportStu);
+        exportAttemptsExcel('LichSuDiem_' + d.exportStu, sa); return;
+      }
+      if (d.inspectAtt) { state.inspectAttemptId = d.inspectAtt; render(); return; }
+      if (d.action === 'open-add-class') { state.showAddClassModal = true; render(); return; }
+      if (d.action === 'open-add-stu') { state.showAddStuModal = true; render(); return; }
+      if (d.action === 'close-modals') { state.showAddClassModal = false; state.showAddStuModal = false; state.inspectAttemptId = null; render(); return; }
+      if (d.action === 'confirm-add-class') {
+        const name = (document.getElementById('newClsName') || {}).value.trim();
+        if (!name) return;
+        const cls = data.classes;
+        cls.unshift({ id: genId('cls'), name, teacherName: (document.getElementById('newClsTeacher') || {}).value.trim() || 'GV Thành Công Edu', createdAt: new Date().toISOString() });
+        writeStore(LS.classes, cls);
+        state.showAddClassModal = false; render(); return;
+      }
+      if (d.action === 'confirm-add-stu') {
+        const name = (document.getElementById('newStuName') || {}).value.trim();
+        if (!name) return;
+        const clsId = (document.getElementById('newStuCls') || {}).value;
+        const cls = data.classes.find((c) => c.id === clsId) || data.classes[0];
+        const code = ((document.getElementById('newStuCode') || {}).value.trim() || `TCE${String(data.students.length + 1).padStart(3, '0')}`).toUpperCase();
+        const stus = data.students;
+        const item = { id: genId('stu'), studentCode: code, fullName: name, classId: cls ? cls.id : 'all', className: cls ? cls.name : 'TOPIK I' };
+        stus.push(item); writeStore(LS.students, stus);
+        state.selectedStuId = item.id; state.showAddStuModal = false; render(); return;
+      }
+
+      // Settings
+      if (d.action === 'save-fb') {
+        const cfg = {
+          apiKey: document.getElementById('fbApiKey').value.trim(),
+          projectId: document.getElementById('fbProjectId').value.trim(),
+          authDomain: document.getElementById('fbAuthDomain').value.trim(),
+          storageBucket: document.getElementById('fbStorage').value.trim(),
+        };
+        if (cfg.apiKey && cfg.projectId) { localStorage.setItem(LS.fbConfig, JSON.stringify(cfg)); alert('Đã lưu cấu hình Firebase!'); render(); }
+        return;
+      }
+      if (d.action === 'reset-demo') {
+        if (!confirm('Khôi phục dữ liệu mẫu ban đầu?')) return;
+        seedIfNeeded(true); render(); return;
+      }
+
+      // Student Portal
+      if (d.stuTab) { state.studentPortalTab = d.stuTab; render(); return; }
+      if (d.action === 'find-room') { state.studentRoomCode = state.studentRoomInput.trim(); render(); return; }
+      if (d.stuChoose) { state.studentPickId = d.stuChoose; render(); return; }
+      if (d.action === 'join-room-now') {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const exam = room && data.exams.find((e) => e.id === room.examId);
+        const stu = data.students.find((s) => s.id === state.studentPickId);
+        if (!room || !exam || !stu) return;
+        const aid = `${room.roomCode}_${stu.id}`;
+        const pMap = data.participantsMap;
+        const list = pMap[room.roomCode] || [];
+        if (!list.some((p) => p.attemptId === aid)) {
+          list.push({
+            attemptId: aid, roomCode: room.roomCode, studentId: stu.id,
+            studentCode: stu.studentCode, studentName: stu.fullName, className: stu.className,
+            status: 'joined', currentQuestion: 1, answeredCount: 0,
+            totalQuestions: exam.questions.length, answers: {}, tabLeaveCount: 0,
+          });
+          pMap[room.roomCode] = list;
+          writeStore(LS.participants, pMap);
+        }
+        state.studentAttemptId = aid; state.studentQIdx = 0; render(); return;
+      }
+      if (d.action === 'leave-room') { state.studentAttemptId = null; state.studentRoomCode = null; state.studentRoomInput = ''; render(); return; }
+      if (d.pickOpt !== undefined) {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        if (!room || room.status !== 'running') return;
+        const pMap = data.participantsMap;
+        const me = (pMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+        if (!me) return;
+        me.answers[Number(d.qNum)] = Number(d.pickOpt);
+        me.answeredCount = Object.keys(me.answers).length;
+        me.currentQuestion = Number(d.qNum);
+        me.status = 'in_progress';
+        writeStore(LS.participants, pMap);
+        render(); return;
+      }
+      if (d.stuNav) {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const exam = room && data.exams.find((e) => e.id === room.examId);
+        if (!exam) return;
+        state.studentQIdx = Math.max(0, Math.min(exam.questions.length - 1, state.studentQIdx + Number(d.stuNav)));
+        const pMap = data.participantsMap;
+        const me = (pMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+        if (me) { me.currentQuestion = exam.questions[state.studentQIdx].number; writeStore(LS.participants, pMap); }
+        render(); return;
+      }
+      if (d.stuJump !== undefined) { state.studentQIdx = Number(d.stuJump); state.studentShowGrid = false; render(); return; }
+      if (d.action === 'toggle-grid') { state.studentShowGrid = !state.studentShowGrid; render(); return; }
+      if (d.action === 'student-submit') {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const exam = room && data.exams.find((e) => e.id === room.examId);
+        const me = room && (data.participantsMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+        if (!room || !exam || !me) return;
+        if (!confirm('Xác nhận nộp bài thi TOPIK I ngay bây giờ?')) return;
+        submitStudentAttempt(room, exam, me, false);
+        render(); return;
+      }
+      if (d.stuRevFilter) { state.studentReviewFilter = d.stuRevFilter; render(); return; }
+      if (d.action === 'lookup-hist') { render(); return; }
+      if (d.quickHist) { state.studentHistoryCode = d.quickHist; render(); return; }
+    });
+
+    // =========================================================================
+    // REALTIME SYNC + TIMER + ANTI-CHEAT VISIBILITY DETECTOR
+    // =========================================================================
+    if (syncChannel) syncChannel.addEventListener('message', () => render());
+    window.addEventListener('storage', (ev) => { if (ev.key && ev.key.startsWith(LS_PREFIX)) render(); });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden || state.mode !== 'student' || !state.studentRoomCode || !state.studentAttemptId) return;
+      const data = getData();
+      const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+      if (!room || room.status !== 'running') return;
+      const pMap = data.participantsMap;
+      const me = (pMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+      if (me && me.status !== 'submitted' && me.status !== 'force_submitted') {
+        me.tabLeaveCount = (me.tabLeaveCount || 0) + 1;
+        state.studentTabWarn = true;
+        writeStore(LS.participants, pMap);
+      }
+    });
+
+    setInterval(() => {
+      const data = getData();
+      const tEl = document.getElementById('liveRoomTimer');
+      if (tEl && state.activeRoomCode) {
+        const r = data.rooms.find((x) => x.roomCode === state.activeRoomCode);
+        if (r) tEl.textContent = fmtSec(getRemainingSeconds(r));
+      }
+      const sEl = document.getElementById('studentExamTimer');
+      if (sEl && state.studentRoomCode && state.studentAttemptId) {
+        const r = data.rooms.find((x) => x.roomCode === state.studentRoomCode);
+        if (r && r.status === 'running') {
+          const rem = getRemainingSeconds(r);
+          sEl.textContent = fmtSec(rem);
+          if (rem <= 0) {
+            const ex = data.exams.find((e) => e.id === r.examId);
+            const me = (data.participantsMap[r.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+            if (ex && me && me.status !== 'submitted' && me.status !== 'force_submitted') {
+              submitStudentAttempt(r, ex, me, false);
+              render();
+            }
+          }
+        }
+      }
+    }, 1000);
+
+    seedIfNeeded(false);
+    render();
+  })();
+  </script>
+</body>
+</html>
