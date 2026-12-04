@@ -72,15 +72,16 @@
 
     // =========================================================================
     // CLOUD REALTIME SYNC (MQTT WSS — ĐỒNG BỘ ĐIỆN THOẠI 4G/WIFI <-> MÁY TÍNH)
+    // Dùng 1 broker thống nhất + hàng đợi gửi tin + cơ chế Ping-Pong tức thì
+    // để đảm bảo tạo phòng thứ 2, 3, 10... điện thoại luôn tìm thấy ngay lập tức!
     // =========================================================================
-    const MQTT_BROKERS = [
-      'wss://broker.emqx.io:8084/mqtt',
-      'wss://broker.hivemq.com:8884/mqtt',
-    ];
+    const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
     const MQTT_NS = 'tce/topik1/v2/room';
     let mqttClient = null;
-    let mqttBrokerIdx = 0;
+    let mqttWaitRetries = 0;
+    let studentPingTimer = null;
     const subscribedTopics = new Set();
+    const pendingPublishes = new Map(); // topic -> { payload, retain }
 
     function getCloudStatusBadge() {
       if (state.cloudStatus === 'connected') {
@@ -105,18 +106,33 @@
       };
     }
 
+    function flushPendingPublishes() {
+      if (!mqttClient || !mqttClient.connected) return;
+      pendingPublishes.forEach((item, topic) => {
+        try {
+          mqttClient.publish(topic, item.payload, { qos: 1, retain: !!item.retain });
+        } catch {}
+      });
+      pendingPublishes.clear();
+    }
+
     function ensureCloudConnected() {
-      if (typeof window.mqtt === 'undefined') return;
+      if (typeof window.mqtt === 'undefined') {
+        if (mqttWaitRetries < 25) {
+          mqttWaitRetries++;
+          setTimeout(ensureCloudConnected, 400);
+        }
+        return;
+      }
       if (mqttClient && (mqttClient.connected || state.cloudStatus === 'connecting')) return;
       state.cloudStatus = 'connecting';
-      const url = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
       try {
-        mqttClient = window.mqtt.connect(url, {
+        mqttClient = window.mqtt.connect(MQTT_BROKER_URL, {
           clientId: 'tce_topik1_' + Math.random().toString(36).slice(2, 10),
           clean: true,
           connectTimeout: 8000,
-          reconnectPeriod: 3500,
-          keepalive: 30,
+          reconnectPeriod: 2500,
+          keepalive: 25,
         });
 
         mqttClient.on('connect', () => {
@@ -124,13 +140,19 @@
           subscribedTopics.forEach((tp) => {
             try { mqttClient.subscribe(tp, { qos: 1 }); } catch {}
           });
-          if (state.mode === 'teacher' && state.activeRoomCode) {
-            subscribeTeacherToRoom(state.activeRoomCode);
-            publishRoomStateToCloud(state.activeRoomCode);
+          // Giáo viên luôn lắng nghe ping của mọi phòng trên máy tính để phản hồi tức thì
+          if (state.mode === 'teacher') {
+            subscribeTopic(`${MQTT_NS}/+/ping`);
+            if (state.activeRoomCode) {
+              subscribeTeacherToRoom(state.activeRoomCode);
+              publishRoomStateToCloud(state.activeRoomCode);
+            }
           }
           if (state.mode === 'student' && state.studentRoomCode) {
             subscribeStudentToRoom(state.studentRoomCode);
+            pingRoomFromStudent(state.studentRoomCode);
           }
+          flushPendingPublishes();
           render();
         });
 
@@ -144,10 +166,14 @@
           render();
         });
 
-        mqttClient.on('error', () => {
-          if (!mqttClient || !mqttClient.connected) {
-            mqttBrokerIdx = (mqttBrokerIdx + 1) % MQTT_BROKERS.length;
+        mqttClient.on('close', () => {
+          if (state.cloudStatus === 'connected') {
+            state.cloudStatus = 'connecting';
           }
+        });
+
+        mqttClient.on('error', () => {
+          // mqtt.js tự động reconnect với reconnectPeriod
         });
 
         mqttClient.on('message', (topic, payloadBuf) => {
@@ -171,22 +197,78 @@
       }
     }
 
+    function unsubscribeTopic(topic) {
+      subscribedTopics.delete(topic);
+      if (mqttClient && mqttClient.connected) {
+        try { mqttClient.unsubscribe(topic); } catch {}
+      }
+    }
+
     function publishTopic(topic, dataObj, retain) {
       ensureCloudConnected();
       const payload = dataObj === null ? '' : JSON.stringify(dataObj);
       if (mqttClient && mqttClient.connected) {
-        try { mqttClient.publish(topic, payload, { qos: 1, retain: !!retain }); } catch {}
+        try {
+          mqttClient.publish(topic, payload, { qos: 1, retain: !!retain });
+          return;
+        } catch {}
       }
+      // Lưu vào hàng đợi để tự gửi ngay khi kết nối lại thành công (không bao giờ mất gói!)
+      pendingPublishes.set(topic, { payload, retain: !!retain });
     }
 
     function subscribeTeacherToRoom(roomCode) {
+      subscribeTopic(`${MQTT_NS}/+/ping`);
       if (!roomCode) return;
       subscribeTopic(`${MQTT_NS}/${roomCode}/student/+`);
     }
 
     function subscribeStudentToRoom(roomCode) {
       if (!roomCode) return;
+      // Hủy lắng nghe phòng cũ nếu học sinh vừa chuyển sang mã phòng mới
+      Array.from(subscribedTopics).forEach((tp) => {
+        if (tp.endsWith('/state') && tp !== `${MQTT_NS}/${roomCode}/state`) {
+          unsubscribeTopic(tp);
+        }
+      });
       subscribeTopic(`${MQTT_NS}/${roomCode}/state`);
+    }
+
+    function pingRoomFromStudent(roomCode) {
+      if (!roomCode) return;
+      publishTopic(`${MQTT_NS}/${roomCode}/ping`, { roomCode, ts: Date.now() }, false);
+    }
+
+    function stopStudentPingLoop() {
+      if (studentPingTimer) {
+        clearInterval(studentPingTimer);
+        studentPingTimer = null;
+      }
+    }
+
+    function startStudentRoomDiscovery(roomCode) {
+      stopStudentPingLoop();
+      if (!roomCode) return;
+      subscribeStudentToRoom(roomCode);
+      pingRoomFromStudent(roomCode);
+      let tries = 0;
+      studentPingTimer = setInterval(() => {
+        tries++;
+        const stillSearching = state.mode === 'student' && state.studentRoomCode === roomCode;
+        const alreadyLoaded = getData().rooms.some((r) => r.roomCode === roomCode);
+        if (!stillSearching || (alreadyLoaded && !state.studentRoomLoading)) {
+          stopStudentPingLoop();
+          return;
+        }
+        pingRoomFromStudent(roomCode);
+        if (tries >= 6 && state.studentRoomLoading) {
+          state.studentRoomLoading = false;
+          render();
+        }
+        if (tries >= 20) {
+          stopStudentPingLoop();
+        }
+      }, 2000);
     }
 
     function publishRoomStateToCloud(roomCode) {
@@ -227,6 +309,16 @@
       const roomCode = parts[4];
       const kind = parts[5];
       if (!roomCode || !kind) return;
+
+      // Giáo viên nhận tín hiệu ping tìm phòng từ điện thoại học sinh -> phản hồi trạng thái phòng NGAY LẬP TỨC!
+      if (kind === 'ping' && state.mode === 'teacher') {
+        const hasRoom = getData().rooms.some((r) => r.roomCode === roomCode);
+        if (hasRoom) {
+          subscribeTeacherToRoom(roomCode);
+          publishRoomStateToCloud(roomCode);
+        }
+        return;
+      }
 
       // Student phone receiving Teacher's room + exam + roster + commands
       if (kind === 'state' && msg.room) {
@@ -271,6 +363,7 @@
 
         if (state.studentRoomCode === roomCode) {
           state.studentRoomLoading = false;
+          stopStudentPingLoop();
         }
         render();
         return;
@@ -1416,7 +1509,7 @@
           </div>
 
           <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            <div class="tce-gradient flex items-center justify-between gap-4 rounded-2xl p-5 text-white shadow-lg lg:col-span-5">
+            <div class="tce-gradient flex flex-col sm:flex-row items-center justify-between gap-4 rounded-2xl p-5 text-white shadow-lg lg:col-span-5">
               <div class="min-w-0">
                 <div class="text-xs font-bold uppercase text-amber-300">QUÉT MÃ QR HOẶC NHẬP MÃ PHÒNG</div>
                 <div class="mt-1 font-mono text-4xl font-extrabold tracking-widest">${esc(room.roomCode)}</div>
@@ -2096,13 +2189,14 @@
             <div class="mx-auto min-h-screen max-w-lg bg-slate-50 pb-12">
               <div class="tce-gradient sticky top-0 z-20 flex items-center justify-between px-4 py-3 text-white shadow">
                 <div><div class="text-[11px] font-bold text-amber-300">KẾT QUẢ & CHỮA BÀI · #${esc(room.roomCode)}</div><div class="text-sm font-bold">${esc(me.studentName)}</div></div>
-                <button data-action="leave-room" class="rounded-lg bg-white/15 px-3 py-1.5 text-xs font-bold">Thoát</button>
+                <button data-action="leave-room" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950">Vào phòng mới</button>
               </div>
               ${!room.allowStudentReview ? `
                 <div class="p-8 text-center">
                   <div class="mx-auto mt-10 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100 text-3xl">✅</div>
                   <h2 class="mt-4 text-xl font-extrabold">Đã nộp bài thành công!</h2>
                   <p class="mt-2 text-sm text-slate-600">Chờ giáo viên bấm <strong>Mở kết quả</strong> trên máy tính để xem điểm TOPIK I và cùng chữa bài!</p>
+                  <button data-action="leave-room" class="mt-6 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50">📱 Nhập mã phòng thi mới</button>
                 </div>
               ` : `
                 <div class="space-y-4 p-4">
@@ -2195,18 +2289,27 @@
                 <span class="rounded-lg bg-slate-200 px-2.5 py-1 text-xs font-bold">${q.points} điểm</span>
               </div>
 
-              ${q.groupInstruction ? `<div class="font-kr rounded-xl bg-slate-200/60 px-3.5 py-2 text-xs font-semibold text-slate-700">${esc(q.groupInstruction)}</div>` : ''}
-
               ${q.section === 'listening' ? `
-                <div class="flex items-center justify-between rounded-2xl border border-blue-200 bg-blue-50 p-3.5">
-                  <span class="text-xs font-bold text-blue-900">${room.allowStudentAudio ? `Nghe câu ${q.number}` : '🔊 Nghe theo loa chung trên lớp'}</span>
-                  ${room.allowStudentAudio ? `<button data-speak-text="${esc(q.listeningScript || '')}" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow">🔊 Phát audio</button>` : ''}
+                <!-- PHẦN NGHE: Ẩn toàn bộ chữ đề bài / hội thoại / script để học sinh chỉ NGHE và chọn đáp án -->
+                <div class="rounded-2xl border-2 border-blue-200 bg-blue-50 p-4 text-center shadow-sm">
+                  <div class="text-xs font-extrabold uppercase tracking-wider text-blue-700">🎧 Phần Nghe (듣기) · Câu ${q.number}</div>
+                  <p class="mt-1 text-xs font-medium text-slate-600">Hãy lắng nghe hội thoại và chọn 1 đáp án đúng bên dưới (① ② ③ ④). Nội dung chữ được ẩn trong khi thi.</p>
+                  ${room.allowStudentAudio ? `
+                    <button data-play-listen-q="${q.number}" class="mt-3 inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-md active:scale-95 hover:bg-blue-700">
+                      🔊 Nghe câu ${q.number}
+                    </button>
+                  ` : `
+                    <div class="mt-3 rounded-xl bg-white/80 px-3 py-2 text-xs font-bold text-blue-900">🔊 Nghe theo loa phát chung của giáo viên trên lớp</div>
+                  `}
                 </div>
-              ` : ''}
-
-              ${q.passage ? `<div class="font-kr whitespace-pre-line rounded-2xl border bg-white p-4 text-[15px] leading-relaxed shadow-sm">${esc(q.passage)}</div>` : ''}
-
-              <h3 class="font-kr text-base font-bold text-slate-900">${esc(q.prompt)}</h3>
+                ${q.imageUrl ? `<div class="overflow-hidden rounded-2xl border bg-white p-2"><img src="${esc(q.imageUrl)}" alt="Minh họa câu ${q.number}" class="mx-auto max-h-60 rounded-xl object-contain" /></div>` : ''}
+              ` : `
+                <!-- PHẦN ĐỌC: Hiển thị đầy đủ hướng dẫn, đoạn văn, hình ảnh và câu hỏi -->
+                ${q.groupInstruction ? `<div class="font-kr rounded-xl bg-slate-200/60 px-3.5 py-2 text-xs font-semibold text-slate-700">${esc(q.groupInstruction)}</div>` : ''}
+                ${q.passage ? `<div class="font-kr whitespace-pre-line rounded-2xl border bg-white p-4 text-[15px] leading-relaxed shadow-sm">${esc(q.passage)}</div>` : ''}
+                ${q.imageUrl ? `<div class="overflow-hidden rounded-2xl border bg-white p-2"><img src="${esc(q.imageUrl)}" alt="Minh họa câu ${q.number}" class="mx-auto max-h-60 rounded-xl object-contain" /></div>` : ''}
+                <h3 class="font-kr text-base font-bold text-slate-900">${esc(q.prompt)}</h3>
+              `}
 
               <div class="space-y-2.5">
                 ${q.options.map((opt, idx) => {
@@ -2588,7 +2691,7 @@
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
@@ -2597,6 +2700,7 @@
         if (state.teacherAuthed) {
           state.mode = 'teacher';
           ensureCloudConnected();
+          subscribeTopic(`${MQTT_NS}/+/ping`);
         } else {
           state.showTeacherLoginModal = true;
           state.teacherPwdError = '';
@@ -2623,6 +2727,7 @@
           state.mode = 'teacher';
           try { sessionStorage.setItem(TEACHER_AUTH_KEY, '1'); } catch {}
           ensureCloudConnected();
+          subscribeTopic(`${MQTT_NS}/+/ping`);
         } else {
           state.teacherPwdError = 'Mật khẩu giáo viên không chính xác! Vui lòng thử lại.';
         }
@@ -2635,7 +2740,20 @@
         render(); return;
       }
       if (d.action === 'enter-student') { state.mode = 'student'; ensureCloudConnected(); render(); return; }
-      if (d.action === 'go-home') { state.mode = 'landing'; state.studentAttemptId = null; saveStudentSession(); render(); return; }
+      if (d.action === 'go-home') {
+        stopStudentPingLoop();
+        state.mode = 'landing';
+        state.studentAttemptId = null;
+        state.studentRoomCode = null;
+        state.studentRoomInput = '';
+        state.studentPickId = '';
+        state.studentRoomLoading = false;
+        saveStudentSession();
+        if (window.location.search) {
+          try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+        }
+        render(); return;
+      }
       if (d.teacherTab) { state.teacherTab = d.teacherTab; render(); return; }
 
       // Exam Bank & Builder
@@ -2807,6 +2925,16 @@
       if (d.revQ) { state.reviewQNum = Number(d.revQ); render(); return; }
       if (d.revAtt) { state.reviewAttemptId = d.revAtt; render(); return; }
       if (d.speakText !== undefined) { speakKorean(d.speakText); return; }
+      if (d.playListenQ !== undefined) {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const exam = room && data.exams.find((e) => e.id === room.examId);
+        const qItem = exam && exam.questions.find((x) => x.number === Number(d.playListenQ));
+        if (qItem) {
+          const textToRead = qItem.listeningScript || qItem.passage || qItem.prompt || '';
+          if (textToRead) speakKorean(textToRead);
+        }
+        return;
+      }
       if (d.action === 'export-room-excel') {
         const subs = data.attempts.filter((a) => a.roomCode === state.reviewRoomCode);
         exportAttemptsExcel('KetQua_Phong_' + state.reviewRoomCode, subs); return;
@@ -3028,20 +3156,21 @@
       // Student Portal
       if (d.stuTab) { state.studentPortalTab = d.stuTab; render(); return; }
       if (d.action === 'find-room') {
-        const code = state.studentRoomInput.trim();
+        const code = state.studentRoomInput.replace(/\s+/g, '').trim();
         if (!code) return;
+        // Xóa sạch phiên phòng cũ trước khi tìm phòng mới (tránh kẹt phòng thi lần trước!)
+        state.studentAttemptId = null;
+        state.studentPickId = '';
+        state.studentSearchText = '';
+        state.studentQIdx = 0;
+        state.studentTabWarn = false;
+        saveStudentSession();
+
         state.studentRoomCode = code;
         const alreadyLocal = data.rooms.some((r) => r.roomCode === code);
         state.studentRoomLoading = !alreadyLocal;
-        subscribeStudentToRoom(code);
-        if (!alreadyLocal) {
-          setTimeout(() => {
-            if (state.studentRoomLoading && state.studentRoomCode === code) {
-              state.studentRoomLoading = false;
-              render();
-            }
-          }, 5000);
-        }
+        try { window.history.replaceState({}, '', `${window.location.pathname}?room=${encodeURIComponent(code)}`); } catch {}
+        startStudentRoomDiscovery(code);
         render(); return;
       }
       if (d.stuChoose) { state.studentPickId = d.stuChoose; render(); return; }
@@ -3072,9 +3201,19 @@
         render(); return;
       }
       if (d.action === 'leave-room') {
-        state.studentAttemptId = null; state.studentRoomCode = null; state.studentRoomInput = '';
+        stopStudentPingLoop();
+        state.studentAttemptId = null;
+        state.studentRoomCode = null;
+        state.studentRoomInput = '';
+        state.studentPickId = '';
+        state.studentSearchText = '';
+        state.studentQIdx = 0;
+        state.studentTabWarn = false;
         state.studentRoomLoading = false;
         saveStudentSession();
+        if (window.location.search) {
+          try { window.history.replaceState({}, '', window.location.pathname); } catch {}
+        }
         render(); return;
       }
       if (d.pickOpt !== undefined) {
@@ -3129,15 +3268,28 @@
     window.addEventListener('storage', (ev) => { if (ev.key && ev.key.startsWith(LS_PREFIX)) render(); });
     window.addEventListener('online', () => {
       ensureCloudConnected();
-      if (state.mode === 'teacher' && state.activeRoomCode) publishRoomStateToCloud(state.activeRoomCode);
-      if (state.mode === 'student' && state.studentRoomCode) subscribeStudentToRoom(state.studentRoomCode);
+      if (state.mode === 'teacher') {
+        subscribeTopic(`${MQTT_NS}/+/ping`);
+        if (state.activeRoomCode) publishRoomStateToCloud(state.activeRoomCode);
+      }
+      if (state.mode === 'student' && state.studentRoomCode) {
+        subscribeStudentToRoom(state.studentRoomCode);
+        pingRoomFromStudent(state.studentRoomCode);
+      }
     });
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
-        // Khi học sinh/giáo viên mở lại màn hình điện thoại sau khi khóa, tự đồng bộ lại ngay
+        // Khi học sinh/giáo viên mở lại màn hình điện thoại sau khi khóa, tự đồng bộ & ping lại ngay
         ensureCloudConnected();
-        if (state.mode === 'student' && state.studentRoomCode) subscribeStudentToRoom(state.studentRoomCode);
+        if (state.mode === 'teacher') {
+          subscribeTopic(`${MQTT_NS}/+/ping`);
+          if (state.activeRoomCode) publishRoomStateToCloud(state.activeRoomCode);
+        }
+        if (state.mode === 'student' && state.studentRoomCode) {
+          subscribeStudentToRoom(state.studentRoomCode);
+          pingRoomFromStudent(state.studentRoomCode);
+        }
         return;
       }
       if (state.mode !== 'student' || !state.studentRoomCode || !state.studentAttemptId) return;
@@ -3188,20 +3340,19 @@
       }
     }, 1000);
 
+    // Heartbeat định kỳ 10 giây khi giáo viên đang mở phòng để đảm bảo điện thoại luôn tìm thấy tức thì
+    setInterval(() => {
+      if (state.mode === 'teacher' && state.activeRoomCode) {
+        publishRoomStateToCloud(state.activeRoomCode);
+      }
+    }, 10000);
+
     seedIfNeeded(false);
     ensureCloudConnected();
     if (state.mode === 'student' && state.studentRoomCode) {
       const localFound = getData().rooms.some((r) => r.roomCode === state.studentRoomCode);
       state.studentRoomLoading = !localFound;
-      subscribeStudentToRoom(state.studentRoomCode);
-      if (!localFound) {
-        setTimeout(() => {
-          if (state.studentRoomLoading) {
-            state.studentRoomLoading = false;
-            render();
-          }
-        }, 5500);
-      }
+      startStudentRoomDiscovery(state.studentRoomCode);
     }
     render();
   })();
