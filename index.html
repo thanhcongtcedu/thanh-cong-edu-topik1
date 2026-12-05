@@ -1583,6 +1583,51 @@
       return list;
     }
 
+    function buildReading40Questions() {
+      const r2 = new Set([31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,49,51,53,55,57]);
+      const list = [];
+      for (let n = 31; n <= 70; n++) {
+        let inst = '[31~33] 무엇에 대한 이야기입니까? 알맞은 것을 고르십시오.';
+        let pr = '무엇에 대한 이야기입니까?';
+        if (n >= 34 && n <= 39) { inst = '[34~39] ( )에 들어갈 가장 알맞은 것을 고르십시오.'; pr = '( )에 들어갈 가장 알맞은 것을 고르십시오.'; }
+        else if (n >= 40 && n <= 42) { inst = '[40~42] 다음을 읽고 맞지 않는 것을 고르십시오.'; pr = '내용과 맞지 않는 것을 고르십시오.'; }
+        else if (n >= 43 && n <= 48) { inst = '[43~48] 다음을 읽고 내용과 같은 것을 고르십시오.'; pr = '내용과 같은 것을 고르십시오.'; }
+        else if (n >= 49 && n <= 56) { inst = '[49~56] 다음을 읽고 물음에 답하십시오.'; pr = '알맞은 것을 고르십시오.'; }
+        else if (n >= 57) { inst = '[57~70] 다음을 읽고 물음에 답하십시오.'; pr = '이 글의 내용과 같은 것 / 중심 생각을 고르십시오.'; }
+        list.push({
+          number: n, section: 'reading', groupInstruction: inst,
+          passage: '', prompt: pr,
+          options: ['', '', '', ''], correctOption: 0, points: r2.has(n) ? 2 : 3, explanation: '',
+        });
+      }
+      return list;
+    }
+
+    function splitFourOptionsFromText(raw) {
+      const text = String(raw || '').trim();
+      if (!text) return null;
+      // Dạng 1: ① ... ② ... ③ ... ④ ...
+      const m1 = text.match(/①([\s\S]*?)②([\s\S]*?)③([\s\S]*?)④([\s\S]*)$/);
+      if (m1) return [m1[1].trim(), m1[2].trim(), m1[3].trim(), m1[4].trim()];
+      // Dạng 2: 1) / 1. ... 2) ... 3) ... 4) ...
+      const m2 = text.match(/(?:^|\n|\s)1[.)]\s*([\s\S]*?)(?:\n|\s)2[.)]\s*([\s\S]*?)(?:\n|\s)3[.)]\s*([\s\S]*?)(?:\n|\s)4[.)]\s*([\s\S]*)$/);
+      if (m2) return [m2[1].trim(), m2[2].trim(), m2[3].trim(), m2[4].trim()];
+      // Dạng 3: A. ... B. ... C. ... D. ...
+      const m3 = text.match(/(?:^|\n|\s)A[.)]\s*([\s\S]*?)(?:\n|\s)B[.)]\s*([\s\S]*?)(?:\n|\s)C[.)]\s*([\s\S]*?)(?:\n|\s)D[.)]\s*([\s\S]*)$/);
+      if (m3) return [m3[1].trim(), m3[2].trim(), m3[3].trim(), m3[4].trim()];
+      // Dạng 4: 4 dòng riêng biệt (copy từ Word/PDF)
+      const lines = text.split(/\r?\n/).map((l) => l.replace(/^(?:[①②③④]|[1-4A-Da-d][.)]|[-•])\s*/, '').trim()).filter(Boolean);
+      if (lines.length === 4) return lines;
+      return null;
+    }
+
+    function isQuestionFilled(q) {
+      if (!q) return false;
+      const nonEmptyOpts = (q.options || []).filter((o) => String(o || '').trim() && !/^[①②③④]$/.test(String(o).trim())).length;
+      if (q.section === 'listening') return nonEmptyOpts >= 2 || !!q.imageUrl;
+      return nonEmptyOpts >= 2 && (String(q.passage || '').trim().length > 0 || String(q.prompt || '').trim().length > 2 || !!q.imageUrl);
+    }
+
     function buildFull70Questions() {
       const l4 = new Set([5, 6, 11, 12, 15, 16, 22, 24, 28, 30]);
       const r2 = new Set([31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,49,51,53,55,57]);
@@ -1691,6 +1736,13 @@
       builderPasteText: '',
       builderKeyString: '',
       builderListenKeyString: '',
+      builderListenFilter: 'all', // 'all' | 'incomplete'
+      builderShowListenPaste: false,
+      builderListenPasteText: '',
+      builderReadView: 'detail', // 'detail' | 'batch'
+      builderShowReadPaste: false,
+      builderReadPasteText: '',
+      builderReadKeyString: '',
       builderPreviewPlIdx: 0,
       builderFeedback: '',
       audioStatusText: '',
@@ -2430,6 +2482,12 @@
       if (state.builderPreviewPlIdx >= playlist.length) state.builderPreviewPlIdx = 0;
       const activeTrack = playlist[state.builderPreviewPlIdx] || null;
       const lWithIdx = qs.map((item, idx) => ({ item, idx })).filter(({ item }) => item.section === 'listening');
+      const rWithIdx = qs.map((item, idx) => ({ item, idx })).filter(({ item }) => item.section === 'reading');
+      const lFilled = lQs.filter(isQuestionFilled).length;
+      const rFilled = rQs.filter(isQuestionFilled).length;
+      const visibleLWithIdx = state.builderListenFilter === 'incomplete'
+        ? lWithIdx.filter(({ item }) => !isQuestionFilled(item))
+        : lWithIdx;
       const filteredNav = qs
         .map((item, idx) => ({ item, idx }))
         .filter(({ item }) => state.editingSectionFilter === 'all' || item.section === state.editingSectionFilter);
@@ -2443,8 +2501,9 @@
                 <h2 class="text-sm sm:text-base font-extrabold">🛠 Trình xây dựng đề thi TOPIK I — Nghe 40p liền mạch &amp; Đọc 60p</h2>
                 <p class="hidden sm:block text-xs text-blue-100">Tải file nghe liền mạch 40 phút + bộ đáp án Nghe (10s/câu) · Phần Đọc 60 phút soạn chi tiết / dán nhanh / Excel-Word-PDF</p>
               </div>
-              <div class="flex items-center gap-2">
-                <button data-action="auto-balance-pts" class="rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-white/25" title="Tự chia điểm chuẩn 100đ Nghe + 100đ Đọc">⚖ Chuẩn 100/100đ</button>
+              <div class="flex items-center gap-1.5 sm:gap-2">
+                <button data-action="renumber-exam" class="rounded-xl bg-white/15 px-2.5 py-1.5 text-xs font-bold text-blue-100 hover:bg-white/25" title="Đánh lại số câu chuẩn 1→30 (Nghe) và 31→70 (Đọc)">🔢 Chuẩn số câu</button>
+                <button data-action="auto-balance-pts" class="rounded-xl bg-white/15 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:bg-white/25" title="Tự chia điểm chuẩn 100đ Nghe + 100đ Đọc">⚖ 100/100đ</button>
                 <button data-action="save-exam" class="rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:bg-amber-300">💾 Lưu đề thi</button>
                 <button data-action="close-exam-modal" class="rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold">✕</button>
               </div>
@@ -2460,10 +2519,10 @@
                   <span class="text-slate-300">+</span>
                   <label class="flex items-center gap-0.5 font-bold text-purple-700">📖<input id="ebReadMin" type="number" min="0" max="120" value="${rMin}" class="w-9 rounded border px-0.5 text-center font-extrabold" />p</label>
                 </div>
-                <div class="col-span-2 md:col-span-3 flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-bold">
-                  <span class="${lPts === 100 ? 'text-emerald-700' : 'text-blue-700'}">🎧 ${lQs.length}c (${lPts}đ)</span>
+                <div class="col-span-2 md:col-span-3 flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-bold">
+                  <span class="${lPts === 100 ? 'text-emerald-700' : 'text-blue-700'}" title="Số câu đã nhập nội dung / tổng số câu Nghe">🎧 ${lFilled}/${lQs.length} (${lPts}đ)</span>
                   <span class="text-slate-300">|</span>
-                  <span class="${rPts === 100 ? 'text-emerald-700' : 'text-purple-700'}">📖 ${rQs.length}c (${rPts}đ)</span>
+                  <span class="${rPts === 100 ? 'text-emerald-700' : 'text-purple-700'}" title="Số câu đã nhập nội dung / tổng số câu Đọc">📖 ${rFilled}/${rQs.length} (${rPts}đ)</span>
                 </div>
               </div>
 
@@ -2571,86 +2630,206 @@
                 <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 class="text-sm font-extrabold text-slate-900">📝 Bước 2 · Xây dựng bộ câu hỏi &amp; đáp án theo file nghe (${lWithIdx.length} câu · ${lPts} điểm)</h3>
-                      <p class="text-xs text-slate-500">Học sinh sẽ chọn đáp án ①②③④ trên điện thoại theo file nghe này. Nhập nội dung 4 đáp án, bấm chọn đáp án đúng màu xanh lá.</p>
+                      <h3 class="text-sm font-extrabold text-slate-900">📝 Bước 2 · Bộ câu hỏi &amp; đáp án Nghe (${lFilled}/${lWithIdx.length} câu đã nhập · ${lPts} điểm)</h3>
+                      <p class="text-xs text-slate-500">💡 <strong>Mẹo siêu nhanh:</strong> Copy cả 4 đáp án (<code>①②③④</code> hoặc 4 dòng) rồi dán vào ô <strong>①</strong> → hệ thống tự tách vào đủ 4 ô!</p>
                     </div>
                     <div class="flex flex-wrap gap-1.5">
-                      <button type="button" data-action="gen-listen-30" class="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white shadow hover:bg-emerald-700">✨ Tạo nhanh 30 câu Nghe (100đ)</button>
-                      <button type="button" data-add-q="listening" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">+ Thêm câu Nghe</button>
+                      <button type="button" data-action="gen-listen-30" class="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white shadow hover:bg-emerald-700">✨ Tạo 30 câu Nghe (100đ)</button>
+                      <button type="button" data-action="toggle-listen-paste" class="rounded-xl border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-extrabold text-blue-800 hover:bg-blue-100">📋 ${state.builderShowListenPaste ? 'Ẩn ô dán nhanh' : 'Dán nhanh câu Nghe'}</button>
+                      <button type="button" data-add-q="listening" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">+ Thêm câu</button>
                     </div>
                   </div>
 
-                  <!-- Dán chuỗi đáp án nhanh cho phần Nghe -->
+                  ${state.builderShowListenPaste ? `
+                    <div class="rounded-xl border-2 border-blue-200 bg-blue-50/50 p-3 space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-extrabold text-blue-950">⚡ Dán danh sách đáp án Nghe từ Word / PDF (giữ nguyên các file MP3 đã tải!)</span>
+                        <span class="text-[11px] text-slate-500">VD: <code>1. ① 어제 먹었어요 ② 집에서 자요 ③ 삼겹살... ④ 식당...</code></span>
+                      </div>
+                      <textarea id="ebListenPasteText" rows="5" placeholder="1. ① 오늘이 수요일이에요. ② 아주 맑고 따뜻해요. ③ 한국어를 공부해요. ④ 내일 학교에 가요.&#10;Đáp án: 2&#10;2. ① 도서관 ② 은행 ③ 병원 ④ 식당&#10;Đáp án: 4" class="font-kr w-full rounded-lg border border-blue-200 bg-white p-2.5 text-xs focus:border-blue-500 focus:outline-none">${esc(state.builderListenPasteText || '')}</textarea>
+                      <div class="flex justify-end gap-2">
+                        <button type="button" data-action="apply-listen-paste" class="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-blue-700">✨ Tự điền vào Phần Nghe</button>
+                      </div>
+                    </div>
+                  ` : ''}
+
+                  <!-- Dán chuỗi đáp án nhanh + Lọc chưa xong -->
                   <div class="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 p-2.5">
-                    <span class="text-xs font-bold text-slate-600">⚡ Điền nhanh đáp án đúng 1→${lWithIdx.length}:</span>
-                    <input id="ebListenKeyStr" value="${esc(state.builderListenKeyString || '')}" placeholder="VD: 2134124321... (30 số 1-4 hoặc A-D)" class="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-bold uppercase focus:border-emerald-500 focus:outline-none" />
-                    <button type="button" data-action="apply-listen-key-str" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700">Áp dụng đáp án Nghe</button>
+                    <span class="text-xs font-bold text-slate-600">⚡ Đáp án đúng 1→${lWithIdx.length}:</span>
+                    <input id="ebListenKeyStr" value="${esc(state.builderListenKeyString || '')}" placeholder="VD: 2134124321... (30 số 1-4 hoặc A-D)" class="min-w-[200px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-bold uppercase focus:border-emerald-500 focus:outline-none" />
+                    <button type="button" data-action="apply-listen-key-str" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700">Áp dụng</button>
+                    <div class="flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] font-bold">
+                      <button type="button" data-lfilter="all" class="rounded px-2 py-1 ${state.builderListenFilter === 'all' ? 'bg-blue-600 text-white' : 'text-slate-600'}">Tất cả (${lWithIdx.length})</button>
+                      <button type="button" data-lfilter="incomplete" class="rounded px-2 py-1 ${state.builderListenFilter === 'incomplete' ? 'bg-amber-500 text-white' : 'text-slate-600'}">Chưa nhập (${lWithIdx.length - lFilled})</button>
+                    </div>
                   </div>
 
                   ${lWithIdx.length === 0 ? `
                     <div class="rounded-xl border border-dashed border-slate-300 py-8 text-center text-xs text-slate-500">
-                      Chưa có câu hỏi phần Nghe nào. Hãy bấm <strong>"✨ Tạo nhanh 30 câu Nghe (100đ)"</strong> ở trên để khởi tạo ngay bộ 30 câu chuẩn TOPIK I!
+                      Chưa có câu hỏi phần Nghe nào. Hãy bấm <strong>"✨ Tạo 30 câu Nghe (100đ)"</strong> ở trên để khởi tạo ngay bộ 30 câu chuẩn TOPIK I!
+                    </div>
+                  ` : visibleLWithIdx.length === 0 ? `
+                    <div class="rounded-xl border border-emerald-200 bg-emerald-50 py-6 text-center text-xs font-bold text-emerald-800">
+                      🎉 Toàn bộ ${lWithIdx.length} câu Phần Nghe đã nhập đủ nội dung!
                     </div>
                   ` : `
                     <div class="space-y-2.5">
-                      ${lWithIdx.map(({ item, idx }) => `
-                        <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2">
+                      ${visibleLWithIdx.map(({ item, idx }) => {
+                        const okFill = isQuestionFilled(item);
+                        return `
+                        <div class="rounded-xl border ${okFill ? 'border-emerald-200 bg-emerald-50/20' : 'border-slate-200 bg-slate-50/60'} p-3 space-y-2">
                           <div class="flex flex-wrap items-center justify-between gap-2">
                             <div class="flex flex-wrap items-center gap-2">
-                              <span class="rounded-lg bg-blue-600 px-2.5 py-0.5 text-xs font-extrabold text-white">Câu ${item.number}</span>
+                              <span class="rounded-lg ${okFill ? 'bg-emerald-600' : 'bg-blue-600'} px-2.5 py-0.5 text-xs font-extrabold text-white">${okFill ? '✓ ' : ''}Câu ${item.number}</span>
                               <label class="flex items-center gap-1 text-[11px] font-bold text-slate-600">Điểm:
                                 <input data-lq-pts="${idx}" type="number" min="1" max="20" value="${item.points}" class="w-12 rounded border border-slate-300 bg-white px-1 py-0.5 text-center font-extrabold" />
                               </label>
-                              <label class="flex items-center gap-1 text-[11px] font-semibold text-indigo-700" title="Tùy chọn: Mốc giây kết thúc câu trong file MP3 để tự dừng ${gapSec}s chọn đáp án">
-                                ⏱ Mốc hết câu (giây):
-                                <input data-lq-end="${idx}" type="number" min="0" value="${item.audioEndSec ?? ''}" placeholder="Tự do" class="w-16 rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-center font-mono text-xs" />
-                              </label>
-                              ${(ex.listeningAudioUrl || ex.listeningAudioLink) ? `<button type="button" data-mark-end-sec="${idx}" class="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100">📍 Lấy giây đang phát</button>` : ''}
-                              ${item.imageUrl ? `<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">🖼 Có ảnh</span>` : ''}
+                              ${playlist.length <= 1 ? `
+                                <label class="flex items-center gap-1 text-[11px] font-semibold text-indigo-700" title="Tùy chọn: Mốc giây kết thúc câu trong file MP3 để tự dừng ${gapSec}s chọn đáp án">
+                                  ⏱ Mốc giây:
+                                  <input data-lq-end="${idx}" type="number" min="0" value="${item.audioEndSec ?? ''}" placeholder="Tự do" class="w-14 rounded border border-indigo-200 bg-white px-1 py-0.5 text-center font-mono text-xs" />
+                                </label>
+                                ${(ex.listeningAudioUrl || ex.listeningAudioLink) ? `<button type="button" data-mark-end-sec="${idx}" class="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100">📍 Lấy giây</button>` : ''}
+                              ` : ''}
+                              ${item.imageUrl ? `<img src="${esc(item.imageUrl)}" class="h-7 w-10 rounded border object-cover" /><button type="button" data-del-q-img="${idx}" class="text-[10px] font-bold text-rose-600 hover:underline">Bỏ ảnh</button>` : ''}
                             </div>
                             <div class="flex items-center gap-1.5">
-                              <button type="button" data-edit-q-detail="${idx}" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100">✏️ Ảnh / Script / Giải thích</button>
+                              <label class="cursor-pointer rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100" title="Tải ảnh tranh cho câu Nghe này">
+                                🖼 ${item.imageUrl ? 'Đổi ảnh' : 'Ảnh'}
+                                <input data-row-img="${idx}" type="file" accept="image/*" class="hidden" />
+                              </label>
+                              <button type="button" data-edit-q-detail="${idx}" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100">✏️ Chi tiết</button>
+                              <button type="button" data-del-q-idx="${idx}" title="Xóa câu này" class="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50">🗑</button>
                             </div>
                           </div>
                           <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
                             ${OPT_SYM.map((sym, oi) => `
                               <div class="flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${item.correctOption === oi ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 bg-white'}">
                                 <button type="button" data-grid-ans="${idx}:${oi}" class="h-6 w-6 shrink-0 rounded font-extrabold text-xs ${item.correctOption === oi ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${sym}</button>
-                                <input data-lq-opt="${idx}:${oi}" value="${esc(item.options[oi] || '')}" placeholder="Đáp án ${sym}" class="font-kr w-full bg-transparent text-xs focus:outline-none" />
+                                <input data-lq-opt="${idx}:${oi}" value="${esc(item.options[oi] || '')}" placeholder="${oi === 0 ? 'Đáp án ① (dán cả 4 để tự tách)' : `Đáp án ${sym}`}" class="font-kr w-full bg-transparent text-xs focus:outline-none" />
                               </div>
                             `).join('')}
                           </div>
                         </div>
-                      `).join('')}
+                      `;
+                      }).join('')}
                     </div>
                   `}
                 </div>
               </div>
             ` : state.builderMode === 'detail' ? `
-              <!-- MODE 1: DETAILED QUESTION EDITOR (PHẦN ĐỌC 60P & CHI TIẾT TỪNG CÂU — GIỮ NGUYÊN CÁCH SOẠN NHANH) -->
-              <div class="flex min-h-[460px] flex-1 flex-col lg:min-h-0 lg:flex-row lg:overflow-hidden">
-                <!-- Left Question Navigator -->
-                <div class="flex max-h-52 w-full shrink-0 flex-col border-b border-slate-200 bg-slate-50 lg:max-h-none lg:w-64 lg:border-b-0 lg:border-r">
-                  <div class="space-y-2 border-b border-slate-200 p-2.5">
-                    <div class="grid grid-cols-3 gap-1">
-                      ${[['all',`Tất cả (${qs.length})`],['listening',`Nghe (${lQs.length})`],['reading',`Đọc (${rQs.length})`]].map(([id, lb]) => `
-                        <button data-eb-sec-filter="${id}" class="rounded-lg py-1 text-[11px] font-bold ${state.editingSectionFilter === id ? 'bg-tce-deep text-white' : 'bg-white text-slate-600'}">${lb}</button>
-                      `).join('')}
+              <!-- MODE 1: PHẦN ĐỌC 60P & SOẠN CHI TIẾT SIÊU NHANH (HỖ TRỢ BẢNG NHANH + DÁN ẢNH CTRL+V + PHÍM TẮT) -->
+              <div class="flex min-h-[460px] flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
+                <!-- Thanh tăng tốc Phần Đọc -->
+                <div class="shrink-0 border-b border-purple-200 bg-purple-50/70 px-4 py-2 space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <div class="flex rounded-lg border border-purple-200 bg-white p-0.5 text-[11px] font-extrabold">
+                        <button type="button" data-read-view="detail" class="rounded-md px-2.5 py-1 ${state.builderReadView === 'detail' ? 'bg-purple-700 text-white shadow-sm' : 'text-purple-800 hover:bg-purple-50'}">✍️ Soạn chi tiết</button>
+                        <button type="button" data-read-view="batch" class="rounded-md px-2.5 py-1 ${state.builderReadView === 'batch' ? 'bg-purple-700 text-white shadow-sm' : 'text-purple-800 hover:bg-purple-50'}">📋 Bảng nhập nhanh Đọc (${rWithIdx.length}c)</button>
+                      </div>
+                      <button type="button" data-action="gen-read-40" class="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-extrabold text-white shadow-sm hover:bg-emerald-700">✨ Tạo 40 câu Đọc (31→70 · 100đ)</button>
+                      <button type="button" data-action="toggle-read-paste" class="rounded-lg border border-purple-300 bg-white px-2.5 py-1.5 text-[11px] font-extrabold text-purple-800 hover:bg-purple-100">📋 ${state.builderShowReadPaste ? 'Ẩn ô dán nhanh' : 'Dán nhanh câu Đọc'}</button>
                     </div>
-                    <div class="grid grid-cols-2 gap-1.5">
-                      <button data-add-q="listening" class="rounded-lg bg-blue-600 py-1.5 text-xs font-bold text-white hover:bg-blue-700">+ Câu Nghe</button>
-                      <button data-add-q="reading" class="rounded-lg bg-purple-600 py-1.5 text-xs font-bold text-white hover:bg-purple-700">+ Câu Đọc</button>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <input id="ebReadKeyStr" value="${esc(state.builderReadKeyString || '')}" placeholder="Đáp án Đọc 31→70 (VD: 1234...)" class="w-44 rounded-lg border border-purple-200 bg-white px-2 py-1 font-mono text-[11px] font-bold uppercase focus:border-emerald-500 focus:outline-none" />
+                      <button type="button" data-action="apply-read-key-str" class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-emerald-700">Áp dụng</button>
                     </div>
                   </div>
-                  <div class="flex-1 space-y-1 overflow-y-auto p-2">
-                    ${filteredNav.map(({ item, idx }) => `
-                      <button data-select-q="${idx}" class="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${idx === state.editingQIdx ? 'bg-blue-600 font-bold text-white shadow-sm' : 'bg-white text-slate-700 hover:bg-slate-100'}">
-                        <span class="truncate">${item.section === 'listening' ? '🎧' : '📖'} Câu ${item.number}</span>
-                        <span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] ${idx === state.editingQIdx ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[item.correctOption]} · ${item.points}đ</span>
-                      </button>
-                    `).join('')}
+                  <div class="hidden sm:flex flex-wrap items-center justify-between gap-2 text-[11px] text-purple-900/80">
+                    <span>⌨ <strong>Phím tắt nhanh:</strong> <kbd class="rounded bg-white px-1 border">Alt+1..4</kbd> chọn đáp án đúng · <kbd class="rounded bg-white px-1 border">Alt+←/→</kbd> chuyển câu · <kbd class="rounded bg-white px-1 border">Ctrl+Enter</kbd> sang câu tiếp · <kbd class="rounded bg-white px-1 border">Ctrl+V</kbd> dán trực tiếp ảnh chụp màn hình hoặc 4 đáp án!</span>
                   </div>
+                  ${state.builderShowReadPaste ? `
+                    <div class="rounded-xl border-2 border-purple-200 bg-white p-3 space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-extrabold text-purple-950">⚡ Dán nhanh các câu Phần Đọc từ Word / PDF (giữ nguyên toàn bộ Phần Nghe &amp; file MP3!)</span>
+                        <span class="text-[11px] text-slate-500">Hỗ trợ đánh số <code>31. ... ①②③④ Đáp án: 1</code></span>
+                      </div>
+                      <textarea id="ebReadPasteText" rows="5" placeholder="31. 저는 사과와 바나나를 좋아합니다.&#10;무엇에 대한 이야기입니까?&#10;① 과일 ② 계절 ③ 운동 ④ 직업&#10;Đáp án: 1" class="font-kr w-full rounded-lg border border-purple-200 bg-slate-50 p-2.5 text-xs focus:border-purple-500 focus:outline-none">${esc(state.builderReadPasteText || '')}</textarea>
+                      <div class="flex justify-end gap-2">
+                        <button type="button" data-action="apply-read-paste" class="rounded-lg bg-purple-700 px-4 py-1.5 text-xs font-extrabold text-white hover:bg-purple-800">✨ Tự điền vào Phần Đọc</button>
+                      </div>
+                    </div>
+                  ` : ''}
                 </div>
+
+                ${state.builderReadView === 'batch' ? `
+                  <!-- BẢNG NHẬP NHANH 40 CÂU ĐỌC (CHỈNH TRỰC TIẾP TRÊN 1 TRANG SIÊU NHANH) -->
+                  <div class="flex-1 space-y-3 overflow-y-auto p-4">
+                    ${rWithIdx.length === 0 ? `
+                      <div class="rounded-2xl border border-dashed border-purple-300 bg-purple-50/40 py-10 text-center space-y-2">
+                        <div class="text-xs font-bold text-purple-900">Chưa có câu Phần Đọc nào.</div>
+                        <button type="button" data-action="gen-read-40" class="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-emerald-700">✨ Tạo ngay 40 câu Đọc chuẩn TOPIK I (Câu 31→70 · 100đ)</button>
+                      </div>
+                    ` : rWithIdx.map(({ item, idx }, rPos) => {
+                      const okFill = isQuestionFilled(item);
+                      return `
+                        <div class="rounded-xl border ${okFill ? 'border-emerald-200 bg-emerald-50/15' : 'border-slate-200 bg-white'} p-3 shadow-sm space-y-2">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span class="rounded-lg ${okFill ? 'bg-emerald-600' : 'bg-purple-700'} px-2.5 py-0.5 text-xs font-extrabold text-white">${okFill ? '✓ ' : ''}Câu ${item.number}</span>
+                              <label class="flex items-center gap-1 text-[11px] font-bold text-slate-600">Điểm:
+                                <input data-rq-pts="${idx}" type="number" min="1" max="20" value="${item.points}" class="w-11 rounded border border-slate-300 bg-white px-1 py-0.5 text-center font-extrabold" />
+                              </label>
+                              ${rPos > 0 ? `<button type="button" data-copy-prev-row="${idx}" class="rounded-lg border border-purple-200 bg-purple-50 px-2 py-0.5 text-[11px] font-bold text-purple-800 hover:bg-purple-100" title="Dùng chung đoạn văn với câu ngay trước (cho cặp câu 49–70)">📋 Lấy đoạn câu trước</button>` : ''}
+                              ${item.imageUrl ? `<img src="${esc(item.imageUrl)}" class="h-7 w-10 rounded border object-cover" /><button type="button" data-del-q-img="${idx}" class="text-[10px] font-bold text-rose-600 hover:underline">Bỏ ảnh</button>` : ''}
+                            </div>
+                            <div class="flex items-center gap-1.5">
+                              <label class="cursor-pointer rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100">
+                                🖼 ${item.imageUrl ? 'Đổi ảnh' : 'Ảnh'}
+                                <input data-row-img="${idx}" type="file" accept="image/*" class="hidden" />
+                              </label>
+                              <button type="button" data-edit-q-detail="${idx}" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100">✏️ Chi tiết</button>
+                              <button type="button" data-del-q-idx="${idx}" class="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50">🗑</button>
+                            </div>
+                          </div>
+                          <div class="grid grid-cols-1 gap-2 lg:grid-cols-12">
+                            <textarea data-rq-passage="${idx}" rows="2" placeholder="📖 Đoạn văn / Thông báo bài đọc (한국어)..." class="font-kr lg:col-span-7 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs focus:border-purple-500 focus:bg-white focus:outline-none">${esc(item.passage || '')}</textarea>
+                            <input data-rq-prompt="${idx}" value="${esc(item.prompt || '')}" placeholder="Câu hỏi chính..." class="font-kr lg:col-span-5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold focus:border-purple-500 focus:outline-none" />
+                          </div>
+                          <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
+                            ${OPT_SYM.map((sym, oi) => `
+                              <div class="flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${item.correctOption === oi ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 bg-white'}">
+                                <button type="button" data-grid-ans="${idx}:${oi}" class="h-6 w-6 shrink-0 rounded font-extrabold text-xs ${item.correctOption === oi ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${sym}</button>
+                                <input data-rq-opt="${idx}:${oi}" value="${esc(item.options[oi] || '')}" placeholder="${oi === 0 ? 'Đáp án ① (dán cả 4 để tự tách)' : `Đáp án ${sym}`}" class="font-kr w-full bg-transparent text-xs focus:outline-none" />
+                              </div>
+                            `).join('')}
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                    <div class="pt-1 text-center">
+                      <button type="button" data-add-q="reading" class="rounded-xl bg-purple-700 px-5 py-2 text-xs font-extrabold text-white shadow hover:bg-purple-800">+ Thêm câu Đọc mới</button>
+                    </div>
+                  </div>
+                ` : `
+                  <!-- CHẾ ĐỘ SOẠN CHI TIẾT TỪNG CÂU -->
+                  <div class="flex min-h-[420px] flex-1 flex-col lg:min-h-0 lg:flex-row lg:overflow-hidden">
+                    <!-- Left Question Navigator -->
+                    <div class="flex max-h-52 w-full shrink-0 flex-col border-b border-slate-200 bg-slate-50 lg:max-h-none lg:w-64 lg:border-b-0 lg:border-r">
+                      <div class="space-y-2 border-b border-slate-200 p-2.5">
+                        <div class="grid grid-cols-3 gap-1">
+                          ${[['all',`Tất cả (${qs.length})`],['listening',`Nghe (${lQs.length})`],['reading',`Đọc (${rQs.length})`]].map(([id, lb]) => `
+                            <button data-eb-sec-filter="${id}" class="rounded-lg py-1 text-[11px] font-bold ${state.editingSectionFilter === id ? 'bg-tce-deep text-white' : 'bg-white text-slate-600'}">${lb}</button>
+                          `).join('')}
+                        </div>
+                        <div class="grid grid-cols-2 gap-1.5">
+                          <button data-add-q="listening" class="rounded-lg bg-blue-600 py-1.5 text-xs font-bold text-white hover:bg-blue-700">+ Câu Nghe</button>
+                          <button data-add-q="reading" class="rounded-lg bg-purple-600 py-1.5 text-xs font-bold text-white hover:bg-purple-700">+ Câu Đọc</button>
+                        </div>
+                      </div>
+                      <div class="flex-1 space-y-1 overflow-y-auto p-2">
+                        ${filteredNav.map(({ item, idx }) => {
+                          const okF = isQuestionFilled(item);
+                          return `
+                          <button data-select-q="${idx}" class="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition ${idx === state.editingQIdx ? 'bg-blue-600 font-bold text-white shadow-sm' : 'bg-white text-slate-700 hover:bg-slate-100'}">
+                            <span class="truncate"><span class="${idx === state.editingQIdx ? 'text-amber-300' : okF ? 'text-emerald-600' : 'text-slate-300'} font-extrabold">${okF ? '✓' : '○'}</span> ${item.section === 'listening' ? '🎧' : '📖'} Câu ${item.number}</span>
+                            <span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] ${idx === state.editingQIdx ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[item.correctOption]} · ${item.points}đ</span>
+                          </button>
+                        `;
+                        }).join('')}
+                      </div>
+                    </div>
 
                 <!-- Right Question Form -->
                 ${q ? `
@@ -2724,7 +2903,10 @@
                         </div>
                       ` : `
                         <div>
-                          <label class="mb-1 block text-xs font-bold text-slate-700">📖 Đoạn văn / Thông báo bài đọc (한국어)</label>
+                          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                            <label class="text-xs font-bold text-slate-700">📖 Đoạn văn / Thông báo bài đọc (한국어)</label>
+                            ${state.editingQIdx > 0 ? `<button type="button" data-action="copy-prev-passage" class="rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-0.5 text-[11px] font-bold text-purple-800 hover:bg-purple-100" title="Dùng chung đoạn văn với câu trước (dành cho cặp câu 49–70)">📋 Lấy đoạn văn từ câu trước</button>` : ''}
+                          </div>
                           <textarea id="qPassage" rows="3" placeholder="Nhập đoạn văn tiếng Hàn của câu đọc..." class="font-kr w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none">${esc(q.passage || '')}</textarea>
                         </div>
                       `}
@@ -2735,7 +2917,7 @@
                           <input id="qPrompt" value="${esc(q.prompt || '')}" class="font-kr w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
                         </div>
                         <div class="md:col-span-4">
-                          <label class="mb-1 block text-xs font-bold text-slate-700">🖼 Ảnh minh họa (câu tranh ảnh)</label>
+                          <label class="mb-1 block text-xs font-bold text-slate-700">🖼 Ảnh minh họa <span class="font-normal text-indigo-600">(hoặc Ctrl+V dán ảnh)</span></label>
                           <div class="flex gap-1.5">
                             <label class="flex-1 cursor-pointer rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-center text-xs font-bold text-slate-600 hover:bg-slate-100">
                               ${q.imageUrl ? 'Đổi ảnh' : '+ Tải ảnh lên'}
@@ -2748,12 +2930,12 @@
                       ${q.imageUrl ? `<img src="${esc(q.imageUrl)}" class="max-h-36 rounded-xl border object-contain" />` : ''}
 
                       <div>
-                        <label class="mb-1.5 block text-xs font-bold text-slate-700">4 đáp án lựa chọn (bấm ①②③④ để chọn đáp án đúng)</label>
+                        <label class="mb-1.5 block text-xs font-bold text-slate-700">4 đáp án lựa chọn <span class="font-normal text-slate-500">(bấm ①②③④ hoặc <strong>Alt+1..4</strong> chọn đáp án đúng · dán cả 4 đáp án vào ô ① để tự tách)</span></label>
                         <div class="grid grid-cols-1 gap-2 md:grid-cols-2">
                           ${OPT_SYM.map((sym, i) => `
                             <div class="flex items-center gap-2 rounded-xl border-2 p-2 transition ${q.correctOption === i ? 'border-emerald-500 bg-emerald-50/70' : 'border-slate-200 bg-white'}">
                               <button type="button" data-set-correct="${i}" class="h-8 w-8 shrink-0 rounded-lg font-extrabold ${q.correctOption === i ? 'bg-emerald-600 text-white shadow' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${sym}</button>
-                              <input data-q-opt="${i}" value="${esc(q.options[i] || '')}" class="font-kr w-full bg-transparent text-sm focus:outline-none" placeholder="Nội dung đáp án ${sym}" />
+                              <input data-q-opt="${i}" value="${esc(q.options[i] || '')}" class="font-kr w-full bg-transparent text-sm focus:outline-none" placeholder="${i === 0 ? 'Đáp án ① (dán cả 4 đáp án để tự tách)' : `Nội dung đáp án ${sym}`}" />
                             </div>
                           `).join('')}
                         </div>
@@ -2767,12 +2949,14 @@
 
                     <!-- Quick Navigation Footer -->
                     <div class="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-5 py-2.5">
-                      <button type="button" data-select-q="${Math.max(0, state.editingQIdx - 1)}" ${state.editingQIdx === 0 ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 disabled:opacity-40">← Câu trước</button>
-                      <button type="button" data-add-q="${q.section}" class="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-extrabold text-white shadow hover:bg-blue-700">+ Lưu & Thêm câu ${q.section === 'listening' ? 'Nghe' : 'Đọc'} tiếp</button>
-                      <button type="button" data-select-q="${Math.min(qs.length - 1, state.editingQIdx + 1)}" ${state.editingQIdx >= qs.length - 1 ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 disabled:opacity-40">Câu sau →</button>
+                      <button type="button" data-select-q="${Math.max(0, state.editingQIdx - 1)}" ${state.editingQIdx === 0 ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 disabled:opacity-40">← Câu trước (Alt+←)</button>
+                      <button type="button" data-add-q="${q.section}" class="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-extrabold text-white shadow hover:bg-blue-700">+ Lưu &amp; Thêm câu ${q.section === 'listening' ? 'Nghe' : 'Đọc'} tiếp</button>
+                      <button type="button" data-select-q="${Math.min(qs.length - 1, state.editingQIdx + 1)}" ${state.editingQIdx >= qs.length - 1 ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 disabled:opacity-40">Câu sau (Alt+→) →</button>
                     </div>
                   </div>
                 ` : ''}
+                  </div>
+                `}
               </div>
             ` : state.builderMode === 'quick' ? `
               <!-- MODE 2: QUICK PASTE FULL EXAM + RAPID 1..70 ANSWER KEY GRID -->
@@ -4222,21 +4406,33 @@
       const ap = document.getElementById('ebAutoPlay'); if (ap) ex.listeningAutoPlay = ap.checked;
       const al = document.getElementById('ebAudioLink'); if (al) ex.listeningAudioLink = al.value.trim();
       const lks = document.getElementById('ebListenKeyStr'); if (lks) state.builderListenKeyString = lks.value;
+      const lpt = document.getElementById('ebListenPasteText'); if (lpt) state.builderListenPasteText = lpt.value;
+      const rpt = document.getElementById('ebReadPasteText'); if (rpt) state.builderReadPasteText = rpt.value;
+      const rks = document.getElementById('ebReadKeyStr'); if (rks) state.builderReadKeyString = rks.value;
       const qp = document.getElementById('ebQuickPaste'); if (qp) state.builderPasteText = qp.value;
       const ks = document.getElementById('ebKeyStr'); if (ks) state.builderKeyString = ks.value;
 
-      // Đồng bộ các ô nhập trực tiếp trong bảng Phần Nghe 40p
-      document.querySelectorAll('[data-lq-opt]').forEach((inp) => {
-        const [qi, oi] = inp.dataset.lqOpt.split(':').map(Number);
+      // Đồng bộ các ô nhập trực tiếp trong bảng Phần Nghe 40p & Bảng nhập nhanh Phần Đọc 60p
+      document.querySelectorAll('[data-lq-opt],[data-rq-opt]').forEach((inp) => {
+        const rawKey = inp.dataset.lqOpt || inp.dataset.rqOpt;
+        const [qi, oi] = rawKey.split(':').map(Number);
         if (ex.questions[qi] && ex.questions[qi].options) ex.questions[qi].options[oi] = inp.value;
       });
-      document.querySelectorAll('[data-lq-pts]').forEach((inp) => {
-        const qi = Number(inp.dataset.lqPts);
+      document.querySelectorAll('[data-lq-pts],[data-rq-pts]').forEach((inp) => {
+        const qi = Number(inp.dataset.lqPts ?? inp.dataset.rqPts);
         if (ex.questions[qi]) ex.questions[qi].points = Number(inp.value) || 3;
       });
       document.querySelectorAll('[data-lq-end]').forEach((inp) => {
         const qi = Number(inp.dataset.lqEnd);
         if (ex.questions[qi]) ex.questions[qi].audioEndSec = inp.value === '' ? undefined : Number(inp.value);
+      });
+      document.querySelectorAll('[data-rq-passage]').forEach((inp) => {
+        const qi = Number(inp.dataset.rqPassage);
+        if (ex.questions[qi]) ex.questions[qi].passage = inp.value;
+      });
+      document.querySelectorAll('[data-rq-prompt]').forEach((inp) => {
+        const qi = Number(inp.dataset.rqPrompt);
+        if (ex.questions[qi]) ex.questions[qi].prompt = inp.value;
       });
 
       const q = ex.questions[state.editingQIdx];
@@ -4352,6 +4548,22 @@
       bind('crReadMin', 'input', (e) => { state.createReadingMin = Math.max(0, Number(e.target.value) || 0); state.createDuration = state.createListeningMin + state.createReadingMin; });
       bind('crListenGap', 'input', (e) => { state.createListeningGap = Math.max(3, Math.min(60, Number(e.target.value) || 10)); });
       bind('ebListenKeyStr', 'input', (e) => { state.builderListenKeyString = e.target.value; });
+      bind('ebListenPasteText', 'input', (e) => { state.builderListenPasteText = e.target.value; });
+      bind('ebReadPasteText', 'input', (e) => { state.builderReadPasteText = e.target.value; });
+      bind('ebReadKeyStr', 'input', (e) => { state.builderReadKeyString = e.target.value; });
+      document.querySelectorAll('[data-row-img]').forEach((inp) => {
+        inp.addEventListener('change', async (e) => {
+          const file = e.target.files[0]; if (!file || !state.editingExam) return;
+          syncEditingQuestionFromDom();
+          const qi = Number(inp.dataset.rowImg);
+          const qItem = state.editingExam.questions[qi];
+          if (qItem) {
+            qItem.imageUrl = await saveMediaFile(file);
+            state.builderFeedback = `✓ Đã gắn ảnh minh họa cho Câu ${qItem.number}!`;
+          }
+          render();
+        });
+      });
       bind('ebAudioLink', 'change', (e) => {
         if (!state.editingExam) return;
         syncEditingQuestionFromDom();
@@ -4513,7 +4725,7 @@
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-mark-end-sec],[data-edit-q-detail],[data-pl-preview],[data-pl-up],[data-pl-down],[data-pl-del],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-lview],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-mark-end-sec],[data-edit-q-detail],[data-lfilter],[data-read-view],[data-del-q-img],[data-del-q-idx],[data-copy-prev-row],[data-pl-preview],[data-pl-up],[data-pl-down],[data-pl-del],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-lview],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
@@ -4642,7 +4854,130 @@
         syncEditingQuestionFromDom();
         state.editingQIdx = Number(d.editQDetail);
         state.editingSectionFilter = 'all';
+        state.builderReadView = 'detail';
         state.builderMode = 'detail';
+        render(); return;
+      }
+      if (d.lfilter) { syncEditingQuestionFromDom(); state.builderListenFilter = d.lfilter; render(); return; }
+      if (d.readView) { syncEditingQuestionFromDom(); state.builderReadView = d.readView; render(); return; }
+      if (d.action === 'toggle-listen-paste') { syncEditingQuestionFromDom(); state.builderShowListenPaste = !state.builderShowListenPaste; render(); return; }
+      if (d.action === 'toggle-read-paste') { syncEditingQuestionFromDom(); state.builderShowReadPaste = !state.builderShowReadPaste; render(); return; }
+      if (d.action === 'apply-listen-paste' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const parsed = parseTextToQuestions('PHẦN NGHE\n' + (state.builderListenPasteText || ''));
+        if (!parsed.length) {
+          state.builderFeedback = 'Chưa tách được câu Nghe nào — hãy đảm bảo có đánh số câu (1. 2. ...) và 4 đáp án ①②③④ hoặc A.B.C.D.';
+          render(); return;
+        }
+        const existingRead = (state.editingExam.questions || []).filter((x) => x.section === 'reading');
+        const oldListen = (state.editingExam.questions || []).filter((x) => x.section === 'listening');
+        const mergedListen = parsed.map((pq, i) => ({
+          ...(oldListen[i] || {}),
+          ...pq,
+          section: 'listening',
+          number: pq.number || (i + 1),
+          audioUrl: oldListen[i] ? oldListen[i].audioUrl : pq.audioUrl,
+          audioName: oldListen[i] ? oldListen[i].audioName : pq.audioName,
+          audioEndSec: oldListen[i] ? oldListen[i].audioEndSec : pq.audioEndSec,
+        }));
+        state.editingExam.questions = [...mergedListen, ...existingRead];
+        state.builderShowListenPaste = false;
+        state.builderFeedback = `✓ Đã tách & điền nhanh ${mergedListen.length} câu Phần Nghe (vẫn giữ nguyên file MP3 đã tải)!`;
+        render(); return;
+      }
+      if (d.action === 'apply-read-paste' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const parsed = parseTextToQuestions('PHẦN ĐỌC\n' + (state.builderReadPasteText || ''));
+        if (!parsed.length) {
+          state.builderFeedback = 'Chưa tách được câu Đọc nào — hãy đảm bảo có đánh số câu (31. 32. ...) và 4 đáp án ①②③④ hoặc A.B.C.D.';
+          render(); return;
+        }
+        const existingListen = (state.editingExam.questions || []).filter((x) => x.section === 'listening');
+        const startNum = existingListen.length >= 30 ? 31 : (existingListen.length + 1);
+        const readList = parsed.map((pq, i) => ({
+          ...pq,
+          section: 'reading',
+          number: pq.number >= 31 ? pq.number : (startNum + i),
+        }));
+        state.editingExam.questions = [...existingListen, ...readList];
+        state.editingQIdx = existingListen.length;
+        state.builderShowReadPaste = false;
+        state.builderFeedback = `✓ Đã tách & điền nhanh ${readList.length} câu Phần Đọc (giữ nguyên toàn bộ Phần Nghe)!`;
+        render(); return;
+      }
+      if (d.action === 'gen-read-40' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const existingListen = (state.editingExam.questions || []).filter((x) => x.section === 'listening');
+        state.editingExam.questions = [...existingListen, ...buildReading40Questions()];
+        state.editingExam.readingMinutes = 60;
+        if (state.editingExam.listeningMinutes === undefined) state.editingExam.listeningMinutes = 40;
+        state.editingExam.durationMinutes = state.editingExam.listeningMinutes + state.editingExam.readingMinutes;
+        state.editingQIdx = existingListen.length;
+        state.editingSectionFilter = 'reading';
+        state.builderFeedback = '✓ Đã tạo nhanh bộ 40 câu Phần Đọc chuẩn TOPIK I (Câu 31→70 · 100 điểm)!';
+        render(); return;
+      }
+      if (d.action === 'apply-read-key-str' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const tokens = (state.builderReadKeyString || '').toUpperCase().match(/[1-4A-D①②③④]/g) || [];
+        if (!tokens.length) {
+          state.builderFeedback = 'Vui lòng nhập chuỗi đáp án Đọc (VD: 12341243 hoặc A B C D).';
+          render(); return;
+        }
+        const rList = (state.editingExam.questions || []).filter((x) => x.section === 'reading');
+        const count = Math.min(rList.length, tokens.length);
+        for (let i = 0; i < count; i++) rList[i].correctOption = parseCorrectOpt(tokens[i]);
+        state.builderFeedback = `✓ Đã điền nhanh đáp án đúng cho ${count} câu Phần Đọc!`;
+        render(); return;
+      }
+      if (d.action === 'copy-prev-passage' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const qs = state.editingExam.questions;
+        const cur = qs[state.editingQIdx];
+        const prev = state.editingQIdx > 0 ? qs[state.editingQIdx - 1] : null;
+        if (cur && prev) {
+          cur.passage = prev.passage || '';
+          if (!cur.groupInstruction && prev.groupInstruction) cur.groupInstruction = prev.groupInstruction;
+          state.builderFeedback = `✓ Đã lấy đoạn văn từ Câu ${prev.number} sang Câu ${cur.number}!`;
+          render();
+        }
+        return;
+      }
+      if (d.copyPrevRow !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const qi = Number(d.copyPrevRow);
+        const qs = state.editingExam.questions;
+        const cur = qs[qi];
+        const prev = qi > 0 ? qs[qi - 1] : null;
+        if (cur && prev) {
+          cur.passage = prev.passage || '';
+          state.builderFeedback = `✓ Đã sao chép đoạn văn từ Câu ${prev.number} sang Câu ${cur.number}!`;
+          render();
+        }
+        return;
+      }
+      if (d.delQImg !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const qItem = state.editingExam.questions[Number(d.delQImg)];
+        if (qItem) qItem.imageUrl = undefined;
+        render(); return;
+      }
+      if (d.delQIdx !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        if (state.editingExam.questions.length <= 1) return;
+        state.editingExam.questions.splice(Number(d.delQIdx), 1);
+        if (state.editingQIdx >= state.editingExam.questions.length) state.editingQIdx = Math.max(0, state.editingExam.questions.length - 1);
+        render(); return;
+      }
+      if (d.action === 'renumber-exam' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const lList = state.editingExam.questions.filter((x) => x.section === 'listening');
+        const rList = state.editingExam.questions.filter((x) => x.section === 'reading');
+        lList.forEach((q, i) => { q.number = i + 1; });
+        const rStart = lList.length === 30 ? 31 : (lList.length + 1);
+        rList.forEach((q, i) => { q.number = rStart + i; });
+        state.editingExam.questions = [...lList, ...rList];
+        state.builderFeedback = `✓ Đã đánh lại số câu chuẩn: Nghe 1→${lList.length}, Đọc ${rStart}→${rStart + Math.max(0, rList.length - 1)}!`;
         render(); return;
       }
       if (d.markEndSec !== undefined) {
@@ -5538,6 +5873,99 @@
       if (d.stuRevFilter) { state.studentReviewFilter = d.stuRevFilter; render(); return; }
       if (d.action === 'lookup-hist') { render(); return; }
       if (d.quickHist) { state.studentHistoryCode = d.quickHist; render(); return; }
+    });
+
+    // =========================================================================
+    // PHÍM TẮT & DÁN THÔNG MINH (CTRL+V ẢNH CHỤP MÀN HÌNH / TÁCH 4 ĐÁP ÁN)
+    // =========================================================================
+    document.addEventListener('keydown', (e) => {
+      if (!state.editingExam || state.builderMode !== 'detail' || state.builderReadView !== 'detail') return;
+      const qs = state.editingExam.questions || [];
+      if (!qs.length) return;
+      // Alt + 1 / 2 / 3 / 4 -> Chọn ngay đáp án đúng ① ② ③ ④
+      if (e.altKey && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault();
+        syncEditingQuestionFromDom();
+        const optIdx = Number(e.key) - 1;
+        const q = qs[state.editingQIdx];
+        if (q) {
+          q.correctOption = optIdx;
+          state.builderFeedback = `✓ Câu ${q.number}: Đã chọn đáp án đúng ${OPT_SYM[optIdx]}`;
+          render();
+        }
+        return;
+      }
+      // Alt + ArrowLeft -> Câu trước
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (state.editingQIdx > 0) {
+          syncEditingQuestionFromDom();
+          state.editingQIdx--;
+          render();
+        }
+        return;
+      }
+      // Alt + ArrowRight hoặc Ctrl + Enter -> Lưu & sang câu kế tiếp (tự thêm câu mới nếu đang ở câu cuối)
+      if ((e.altKey && e.key === 'ArrowRight') || (e.ctrlKey && e.key === 'Enter')) {
+        e.preventDefault();
+        syncEditingQuestionFromDom();
+        if (state.editingQIdx < qs.length - 1) {
+          state.editingQIdx++;
+        } else {
+          const cur = qs[state.editingQIdx];
+          const sec = cur ? cur.section : 'reading';
+          const n = Math.max(...qs.map((x) => x.number)) + 1;
+          qs.push({ number: n, section: sec, prompt: `Câu ${n}`, options: ['', '', '', ''], correctOption: 0, points: sec === 'reading' ? 3 : 3, explanation: '' });
+          state.editingQIdx = qs.length - 1;
+        }
+        render();
+      }
+    });
+
+    document.addEventListener('paste', async (e) => {
+      if (!state.editingExam) return;
+      const cd = e.clipboardData;
+      if (!cd) return;
+
+      // 1. Dán trực tiếp ảnh chụp màn hình (Win+Shift+S / Copy ảnh) vào câu hỏi đang soạn!
+      const imgItem = Array.from(cd.items || []).find((it) => it.type && it.type.startsWith('image/'));
+      if (imgItem) {
+        const blob = imgItem.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          syncEditingQuestionFromDom();
+          const q = state.editingExam.questions[state.editingQIdx];
+          if (q) {
+            q.imageUrl = await saveMediaFile(blob);
+            state.builderFeedback = `✓ Đã dán ảnh chụp màn hình trực tiếp vào Câu ${q.number}!`;
+            render();
+          }
+          return;
+        }
+      }
+
+      // 2. Dán cùng lúc 4 đáp án (①②③④ hoặc 4 dòng) vào ô Đáp án ① -> tự động tách vào đủ 4 ô!
+      const active = document.activeElement;
+      if (active && active.tagName === 'INPUT') {
+        const isFirstDetailOpt = active.dataset.qOpt === '0';
+        const lqKey = active.dataset.lqOpt || active.dataset.rqOpt || '';
+        const isFirstRowOpt = lqKey.endsWith(':0');
+        if (isFirstDetailOpt || isFirstRowOpt) {
+          const text = cd.getData('text/plain');
+          const parts = splitFourOptionsFromText(text);
+          if (parts && parts.length === 4) {
+            e.preventDefault();
+            syncEditingQuestionFromDom();
+            const targetIdx = isFirstDetailOpt ? state.editingQIdx : Number(lqKey.split(':')[0]);
+            const q = state.editingExam.questions[targetIdx];
+            if (q) {
+              q.options = parts;
+              state.builderFeedback = `✓ Đã tự động tách 4 đáp án ① ② ③ ④ cho Câu ${q.number}!`;
+              render();
+            }
+          }
+        }
+      }
     });
 
     // =========================================================================
