@@ -419,27 +419,37 @@
       }
     }
 
-    function getTopikPhaseInfo(room, remSec) {
+    function getRoomPhase(room, exam) {
+      if (!room) return 'listening';
+      if (room.examPhase === 'listening' || room.examPhase === 'reading') return room.examPhase;
+      const hasL = exam ? (exam.questions || []).some((q) => q.section === 'listening') : Number(room.listeningMinutes) > 0;
+      return hasL ? 'listening' : 'reading';
+    }
+
+    function getTopikPhaseInfo(room, remSec, exam) {
       if (!room) return null;
-      if (Number(room.durationMinutes) === 100) {
-        if (remSec > 3600) {
-          return {
-            label: '🎧 Phần 1: Nghe (듣기 · 40 phút)',
-            cls: 'bg-blue-100 text-blue-800 border-blue-200',
-          };
-        }
+      const phase = getRoomPhase(room, exam);
+      const lMin = Number(room.listeningMinutes ?? 40);
+      const rMin = Number(room.readingMinutes ?? 60);
+      if (phase === 'listening' && lMin > 0) {
         return {
-          label: '📖 Phần 2: Đọc (읽기 · 60 phút)',
+          phase: 'listening',
+          label: `🎧 Phần 1: Thi Nghe liền mạch (듣기 · ${lMin} phút)`,
+          cls: 'bg-blue-100 text-blue-800 border-blue-200',
+        };
+      }
+      if (rMin > 0) {
+        return {
+          phase: 'reading',
+          label: `📖 Phần 2: Thi Đọc (읽기 · ${rMin} phút)`,
           cls: 'bg-purple-100 text-purple-800 border-purple-200',
         };
       }
-      if (Number(room.durationMinutes) === 40) {
-        return { label: '🎧 Chuẩn phần Nghe TOPIK I (40 phút)', cls: 'bg-blue-100 text-blue-800 border-blue-200' };
-      }
-      if (Number(room.durationMinutes) === 60) {
-        return { label: '📖 Chuẩn phần Đọc TOPIK I (60 phút)', cls: 'bg-purple-100 text-purple-800 border-purple-200' };
-      }
-      return null;
+      return {
+        phase: 'listening',
+        label: `🎧 Phần Nghe (듣기 · ${room.durationMinutes || 40} phút)`,
+        cls: 'bg-blue-100 text-blue-800 border-blue-200',
+      };
     }
 
     function renderQrIntoElement(containerEl, url, size) {
@@ -994,6 +1004,379 @@
       if (textToRead) speakKorean(textToRead, cfg);
     }
 
+    // =========================================================================
+    // CONTINUOUS 40-MINUTE LISTENING CONTROLLER + 10-SECOND ANSWER COUNTDOWN
+    // =========================================================================
+    const contListen = {
+      active: false,
+      mode: 'idle', // 'mp3' | 'script' | 'idle'
+      role: null,   // 'teacher' | 'student'
+      roomCode: null,
+      token: 0,
+      audio: null,
+      paused: false,
+      currentQNum: null,
+      gapLeft: 0,
+      gapTotal: 10,
+      gapTimer: null,
+      triggeredEnds: new Set(),
+      needsUserGesture: false,
+      lastCueSyncAt: 0,
+      statusText: '',
+    };
+
+    function clearGapTimer() {
+      if (contListen.gapTimer) {
+        clearInterval(contListen.gapTimer);
+        contListen.gapTimer = null;
+      }
+      contListen.gapLeft = 0;
+    }
+
+    function stopContinuousListening() {
+      contListen.token++;
+      contListen.active = false;
+      contListen.mode = 'idle';
+      contListen.paused = false;
+      contListen.needsUserGesture = false;
+      contListen.currentQNum = null;
+      contListen.statusText = '';
+      clearGapTimer();
+      if (contListen.audio) {
+        try { contListen.audio.pause(); } catch {}
+        contListen.audio = null;
+      }
+      contListen.triggeredEnds.clear();
+      stopKoreanAudio();
+      updateContinuousListeningDom();
+    }
+
+    function playSoftBeep(freq, dur) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ctx = new AC();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq || 660, ctx.currentTime);
+        gain.gain.setValueAtTime(0.001, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + (dur || 0.25));
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(); osc.stop(ctx.currentTime + (dur || 0.25) + 0.02);
+        setTimeout(() => { try { ctx.close(); } catch {} }, 400);
+      } catch {}
+    }
+
+    function syncListeningCueToRoom(roomCode, extra) {
+      if (!roomCode || state.mode !== 'teacher') return;
+      const rooms = readStore(LS.rooms, []);
+      const r = rooms.find((x) => x.roomCode === roomCode);
+      if (!r) return;
+      r.listeningCue = {
+        mode: contListen.mode,
+        paused: contListen.paused,
+        qNumber: contListen.currentQNum,
+        gapLeft: contListen.gapLeft,
+        gapTotal: contListen.gapTotal,
+        audioTime: contListen.audio ? Math.floor(contListen.audio.currentTime || 0) : 0,
+        audioDuration: contListen.audio && isFinite(contListen.audio.duration) ? Math.floor(contListen.audio.duration) : ((r.listeningMinutes || 40) * 60),
+        statusText: contListen.statusText || '',
+        updatedAt: Date.now(),
+        ...(extra || {}),
+      };
+      localStorage.setItem(LS.rooms, JSON.stringify(rooms));
+      publishRoomStateToCloud(roomCode);
+    }
+
+    function updateContinuousListeningDom() {
+      const a = contListen.audio;
+      const curSec = a ? Math.floor(a.currentTime || 0) : 0;
+      const durSec = a && isFinite(a.duration) && a.duration > 0 ? Math.floor(a.duration) : 2400;
+      const pct = durSec > 0 ? Math.min(100, Math.round((curSec / durSec) * 100)) : 0;
+
+      document.querySelectorAll('[data-cont-time]').forEach((el) => {
+        el.textContent = `${fmtSec(curSec)} / ${fmtSec(durSec)}`;
+      });
+      document.querySelectorAll('[data-cont-bar]').forEach((el) => {
+        el.style.width = pct + '%';
+      });
+      document.querySelectorAll('[data-cont-status]').forEach((el) => {
+        if (contListen.statusText) el.textContent = contListen.statusText;
+      });
+      document.querySelectorAll('[data-gap-box]').forEach((el) => {
+        const show = contListen.gapLeft > 0;
+        el.classList.toggle('hidden', !show);
+      });
+      document.querySelectorAll('[data-gap-sec]').forEach((el) => {
+        el.textContent = String(contListen.gapLeft);
+      });
+      document.querySelectorAll('[data-gap-bar]').forEach((el) => {
+        const gp = contListen.gapTotal > 0 ? Math.round((contListen.gapLeft / contListen.gapTotal) * 100) : 0;
+        el.style.width = gp + '%';
+      });
+    }
+
+    function runAnswerGapCountdown(seconds, qNumber, roomCode, token) {
+      return new Promise((resolve) => {
+        clearGapTimer();
+        const total = Math.max(3, Math.min(60, Number(seconds) || 10));
+        contListen.gapTotal = total;
+        contListen.gapLeft = total;
+        contListen.currentQNum = qNumber || contListen.currentQNum;
+        contListen.statusText = `⏱ Đang đếm ngược ${total} giây chọn đáp án${qNumber ? ' Câu ' + qNumber : ''}...`;
+        playSoftBeep(784, 0.2);
+        updateContinuousListeningDom();
+        if (state.mode === 'teacher') syncListeningCueToRoom(roomCode);
+
+        contListen.gapTimer = setInterval(() => {
+          if (token !== contListen.token || !contListen.active) {
+            clearGapTimer();
+            resolve();
+            return;
+          }
+          if (contListen.paused) return;
+          contListen.gapLeft = Math.max(0, contListen.gapLeft - 1);
+          updateContinuousListeningDom();
+          if (state.mode === 'teacher') syncListeningCueToRoom(roomCode);
+          if (contListen.gapLeft <= 0) {
+            clearGapTimer();
+            playSoftBeep(1046, 0.18);
+            resolve();
+          }
+        }, 1000);
+      });
+    }
+
+    function pauseContinuousListening() {
+      contListen.paused = true;
+      if (contListen.audio) { try { contListen.audio.pause(); } catch {} }
+      if ('speechSynthesis' in window) { try { window.speechSynthesis.pause(); } catch {} }
+      contListen.statusText = '⏸ Đang tạm dừng file nghe...';
+      updateContinuousListeningDom();
+      if (state.mode === 'teacher' && contListen.roomCode) syncListeningCueToRoom(contListen.roomCode);
+    }
+
+    function resumeContinuousListening() {
+      if (!contListen.active) return;
+      contListen.paused = false;
+      contListen.needsUserGesture = false;
+      if (contListen.audio && contListen.gapLeft <= 0) {
+        contListen.audio.play().catch(() => { contListen.needsUserGesture = true; render(); });
+      }
+      if ('speechSynthesis' in window) { try { window.speechSynthesis.resume(); } catch {} }
+      contListen.statusText = contListen.mode === 'mp3'
+        ? '🔊 Đang phát File Nghe liền mạch 40 phút...'
+        : `🔊 Đang phát Câu ${contListen.currentQNum || 1}...`;
+      updateContinuousListeningDom();
+      if (state.mode === 'teacher' && contListen.roomCode) syncListeningCueToRoom(contListen.roomCode);
+    }
+
+    async function triggerManualGapOnMp3(room, exam) {
+      if (!contListen.active || contListen.mode !== 'mp3' || !contListen.audio) return;
+      const token = contListen.token;
+      const gapSec = Number((room && room.listeningGapSec) ?? (exam && exam.listeningGapSec) ?? 10);
+      try { contListen.audio.pause(); } catch {}
+      await runAnswerGapCountdown(gapSec, contListen.currentQNum, room ? room.roomCode : null, token);
+      if (token === contListen.token && contListen.active && !contListen.paused && contListen.audio) {
+        contListen.statusText = '🔊 Đang phát File Nghe liền mạch 40 phút...';
+        contListen.audio.play().catch(() => {});
+        if (state.mode === 'teacher' && room) syncListeningCueToRoom(room.roomCode);
+        updateContinuousListeningDom();
+      }
+    }
+
+    async function startContinuousListening(room, exam, role, forceUserGesture) {
+      if (!room || !exam) return;
+      if (room.status !== 'running' || getRoomPhase(room, exam) !== 'listening') return;
+      // Tránh khởi động trùng cho cùng phòng khi đang chạy ổn định
+      if (contListen.active && contListen.roomCode === room.roomCode && contListen.role === role && !forceUserGesture) {
+        if (contListen.paused) resumeContinuousListening();
+        return;
+      }
+
+      stopContinuousListening();
+      const token = contListen.token;
+      contListen.active = true;
+      contListen.role = role;
+      contListen.roomCode = room.roomCode;
+      contListen.paused = false;
+      contListen.needsUserGesture = false;
+
+      const gapSec = Math.max(3, Number(room.listeningGapSec ?? exam.listeningGapSec ?? 10));
+      contListen.gapTotal = gapSec;
+      const lQs = (exam.questions || []).filter((q) => q.section === 'listening').sort((a, b) => a.number - b.number);
+      const audioSourceRef = (exam.listeningAudioLink && exam.listeningAudioLink.trim()) || exam.listeningAudioUrl || '';
+
+      // CHẾ ĐỘ 1: CÓ FILE NGHE LIỀN MẠCH 40 PHÚT (.MP3 / .WAV / LINK TRỰC TUYẾN)
+      if (audioSourceRef) {
+        const src = await resolveMedia(audioSourceRef);
+        if (token !== contListen.token) return;
+        if (src) {
+          contListen.mode = 'mp3';
+          const audio = new Audio(src);
+          audio.preload = 'auto';
+          contListen.audio = audio;
+          contListen.statusText = `🔊 Đang phát File Nghe liền mạch (${exam.listeningAudioName || '40 phút'})...`;
+
+          // Đồng bộ thời điểm nếu học sinh vào sau khi phòng đã bắt đầu phát
+          if (room.listeningStartedAt) {
+            const elapsed = Math.max(0, Math.floor((Date.now() - new Date(room.listeningStartedAt).getTime()) / 1000));
+            if (elapsed > 2) {
+              audio.addEventListener('loadedmetadata', () => {
+                if (isFinite(audio.duration) && elapsed < audio.duration - 2) {
+                  try { audio.currentTime = elapsed; } catch {}
+                }
+              }, { once: true });
+            }
+          }
+
+          const markedQs = lQs.filter((q) => Number(q.audioEndSec) > 0).sort((a, b) => Number(a.audioEndSec) - Number(b.audioEndSec));
+
+          audio.ontimeupdate = async () => {
+            if (token !== contListen.token || !contListen.active) return;
+            const cur = audio.currentTime || 0;
+
+            // Xác định câu đang nghe nếu có đánh mốc giây
+            if (markedQs.length > 0) {
+              const activeQ = markedQs.find((q) => cur <= Number(q.audioEndSec)) || markedQs[markedQs.length - 1];
+              if (activeQ && contListen.currentQNum !== activeQ.number) {
+                contListen.currentQNum = activeQ.number;
+                contListen.statusText = `🔊 Đang phát Câu ${activeQ.number} (File nghe liền mạch 40 phút)...`;
+              }
+              // Nếu vừa chạm mốc kết thúc của 1 câu -> tự dừng 10 giây chọn đáp án rồi tự phát tiếp!
+              for (const mq of markedQs) {
+                if (!contListen.triggeredEnds.has(mq.number) && cur >= Number(mq.audioEndSec) && cur <= Number(mq.audioEndSec) + 2.5) {
+                  contListen.triggeredEnds.add(mq.number);
+                  try { audio.pause(); } catch {}
+                  await runAnswerGapCountdown(gapSec, mq.number, room.roomCode, token);
+                  if (token === contListen.token && contListen.active && !contListen.paused && contListen.audio === audio) {
+                    const nextQ = lQs.find((x) => x.number > mq.number);
+                    contListen.currentQNum = nextQ ? nextQ.number : mq.number;
+                    contListen.statusText = nextQ
+                      ? `🔊 Đang phát Câu ${nextQ.number} (File nghe liền mạch 40 phút)...`
+                      : '🔊 Đang phát tiếp file nghe liền mạch...';
+                    audio.play().catch(() => {});
+                    if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+                  }
+                  break;
+                }
+              }
+            }
+
+            updateContinuousListeningDom();
+            if (role === 'teacher' && Date.now() - contListen.lastCueSyncAt > 4000) {
+              contListen.lastCueSyncAt = Date.now();
+              syncListeningCueToRoom(room.roomCode);
+            }
+          };
+
+          audio.onended = () => {
+            if (token !== contListen.token) return;
+            contListen.statusText = '✓ Đã phát hết File Nghe 40 phút!';
+            updateContinuousListeningDom();
+            if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+          };
+
+          try {
+            await audio.play();
+            contListen.needsUserGesture = false;
+            if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+            updateContinuousListeningDom();
+            render();
+            return;
+          } catch (err) {
+            // Trình duyệt di động chặn autoplay nếu chưa chạm màn hình -> hiện nút 1 chạm nổi bật
+            contListen.needsUserGesture = true;
+            contListen.statusText = '🔊 Bấm nút "Bật tiếng File Nghe 40p" để nghe liền mạch';
+            render();
+            return;
+          }
+        }
+      }
+
+      // CHẾ ĐỘ 2: KHÔNG CÓ FILE MP3 -> TỰ ĐỘNG ĐỌC LIỀN MẠCH 2 GIỌNG NAM/NỮ CÂU 1→30 + 10 GIÂY CHỌN ĐÁP ÁN MỖI CÂU
+      if (!lQs.length) {
+        contListen.active = false;
+        contListen.mode = 'idle';
+        return;
+      }
+
+      // Nếu học sinh tắt allowStudentAudio thì chỉ nhận tiến độ loa từ giáo viên
+      if (role === 'student' && !room.allowStudentAudio) {
+        contListen.active = false;
+        contListen.mode = 'idle';
+        return;
+      }
+
+      contListen.mode = 'script';
+      const voiceCfg = getVoiceSettings();
+      const waitWhilePaused = async () => {
+        while (contListen.paused && token === contListen.token && contListen.active) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      };
+
+      for (let i = 0; i < lQs.length; i++) {
+        if (token !== contListen.token || !contListen.active) return;
+        await waitWhilePaused();
+        if (token !== contListen.token || !contListen.active) return;
+
+        const qItem = lQs[i];
+        contListen.currentQNum = qItem.number;
+        contListen.statusText = `🔊 Đang đọc Câu ${qItem.number}/${lQs.length} (2 giọng Nam–Nữ · chuẩn TOPIK I)...`;
+
+        // Tự chuyển màn hình học sinh tới đúng câu đang đọc nếu bật tự theo dõi
+        if (role === 'student' && state.studentAutoFollowListen && state.studentListenView === 'single') {
+          const idxInExam = exam.questions.findIndex((x) => x.number === qItem.number);
+          if (idxInExam >= 0 && state.studentQIdx !== idxInExam) {
+            state.studentQIdx = idxInExam;
+            render();
+          }
+        }
+        updateContinuousListeningDom();
+        if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+
+        // Nếu câu có audio riêng thì phát audio riêng, ngược lại đọc 2 giọng Nam-Nữ
+        if (qItem.audioUrl) {
+          await playExamListeningQuestion(exam, qItem, voiceCfg);
+        } else {
+          const scriptText = qItem.listeningScript || qItem.prompt || '';
+          if (scriptText) await speakKorean(scriptText, voiceCfg);
+        }
+
+        if (token !== contListen.token || !contListen.active) return;
+        await waitWhilePaused();
+        if (token !== contListen.token || !contListen.active) return;
+
+        // Đọc xong mỗi câu -> Đếm ngược ĐÚNG 10 GIÂY để học sinh chọn đáp án!
+        await runAnswerGapCountdown(gapSec, qItem.number, room.roomCode, token);
+      }
+
+      if (token === contListen.token) {
+        contListen.statusText = '✓ Đã hoàn tất toàn bộ phần Nghe! Chuẩn bị sang Phần Đọc 60 phút.';
+        updateContinuousListeningDom();
+        if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+      }
+    }
+
+    function advanceRoomToReadingPhase(roomCode, autoByTimer) {
+      stopContinuousListening();
+      const rooms = readStore(LS.rooms, []);
+      const room = rooms.find((r) => r.roomCode === roomCode);
+      if (!room) return;
+      const rMin = Number(room.readingMinutes ?? 60);
+      if (rMin <= 0) return;
+      room.examPhase = 'reading';
+      room.remainingSeconds = rMin * 60;
+      room.timerStartedAt = room.status === 'running' ? new Date().toISOString() : null;
+      room.listeningCue = null;
+      writeStore(LS.rooms, rooms);
+      publishRoomStateToCloud(room.roomCode);
+      render();
+    }
+
     // IndexedDB for large MP3 / PDF files
     function openMediaDb() {
       return new Promise((resolve, reject) => {
@@ -1067,6 +1450,27 @@
       { number: 15, section: 'reading', groupInstruction: '[15~16] 다음을 읽고 물음에 답하십시오.', passage: '민수 씨는 매주 일요일마다 집 근처 공원에서 달리기를 합니다. 처음에는 10분만 뛰어도 아주 힘들었습니다. 하지만 매일 조금씩 연습해서 이제는 1시간 동안 쉴 틈 없이 달릴 수 있습니다. 민수 씨는 다음 달 마라톤 대회에 나갈 계획입니다.', prompt: '민수 씨가 다음 달에 하려는 일은 무엇입니까?', options: ['공원에서 수영을 한다.', '마라톤 대회에 참가한다.', '새 운동화를 판다.', '다른 도시로 이사한다.'], correctOption: 1, points: 10, explanation: 'Câu cuối: "다음 달 마라톤 대회에 나갈 계획입니다" (Dự định tháng sau tham gia giải chạy marathon). Chọn ②.' },
       { number: 16, section: 'reading', groupInstruction: '[15~16] 다음을 읽고 물음에 답하십시오.', passage: '민수 씨는 매주 일요일마다 집 근처 공원에서 달리기를 합니다. 처음에는 10분만 뛰어도 아주 힘들었습니다. 하지만 매일 조금씩 연습해서 이제는 1시간 동안 쉴 틈 없이 달릴 수 있습니다. 민수 씨는 다음 달 마라톤 대회에 나갈 계획입니다.', prompt: '이 글의 내용과 같은 것을 고르십시오.', options: ['민수 씨는 처음부터 1시간을 쉽게 달렸다.', '민수 씨는 일요일마다 공원에서 달린다.', '민수 씨는 달리기를 싫어한다.', '민수 씨는 어제 마라톤 대회에서 1등을 했다.'], correctOption: 1, points: 10, explanation: 'Câu đầu: "매주 일요일마다 집 근처 공원에서 달리기를 합니다." → Chọn ②.' },
     ];
+
+    function buildListening30Questions() {
+      const l4 = new Set([5, 6, 11, 12, 15, 16, 22, 24, 28, 30]);
+      const list = [];
+      for (let n = 1; n <= 30; n++) {
+        let inst = '[1~4] 다음을 듣고 <보기>와 같이 물음에 맞는 대답을 고르십시오.';
+        if (n >= 5 && n <= 6) inst = '[5~6] 다음을 듣고 이어지는 말을 고르십시오.';
+        else if (n >= 7 && n <= 10) inst = '[7~10] 여기는 어디입니까? 알맞은 것을 고르십시오.';
+        else if (n >= 11 && n <= 14) inst = '[11~14] 다음은 무엇에 대해 말하고 있습니까?';
+        else if (n >= 15 && n <= 16) inst = '[15~16] 다음 대화를 듣고 알맞은 그림을 고르십시오.';
+        else if (n >= 17 && n <= 21) inst = '[17~21] 다음을 듣고 대화의 내용과 같은 것을 고르십시오.';
+        else if (n >= 22 && n <= 24) inst = '[22~24] 다음을 듣고 여자의 중심 생각을 고르십시오.';
+        else if (n >= 25) inst = '[25~30] 다음을 듣고 물음에 답하십시오.';
+        list.push({
+          number: n, section: 'listening', groupInstruction: inst,
+          listeningScript: '', prompt: `Câu ${n} (Nghe theo file 40 phút)`,
+          options: ['', '', '', ''], correctOption: 0, points: l4.has(n) ? 4 : 3, explanation: '',
+        });
+      }
+      return list;
+    }
 
     function buildFull70Questions() {
       const l4 = new Set([5, 6, 11, 12, 15, 16, 22, 24, 28, 30]);
@@ -1172,18 +1576,22 @@
       editingExam: null, // null when closed, object when modal open
       editingQIdx: 0,
       editingSectionFilter: 'all',
-      builderMode: 'detail', // 'detail' | 'quick' | 'upload'
+      builderMode: 'listening', // 'listening' | 'detail' | 'quick' | 'upload'
       builderPasteText: '',
       builderKeyString: '',
+      builderListenKeyString: '',
       builderFeedback: '',
       audioStatusText: '',
 
-      // Room Control (Mặc định chuẩn thời gian thi TOPIK I: 100 phút = 40p Nghe + 60p Đọc)
+      // Room Control (Mặc định chuẩn thời gian thi TOPIK I: 40p Nghe liền mạch + 60p Đọc = 100p)
       activeRoomCode: null,
       showQrZoomModal: false,
       createExamId: '',
       createClassId: '',
       createDuration: 100,
+      createListeningMin: 40,
+      createReadingMin: 60,
+      createListeningGap: 10,
       createAllowAudio: true,
 
       // Review Mode
@@ -1218,6 +1626,8 @@
       studentAttemptId: (!initialRoomParam && restoredStuSess) ? restoredStuSess.attemptId : (restoredStuSess && restoredStuSess.roomCode === initialRoomParam ? restoredStuSess.attemptId : null),
       studentQIdx: restoredStuSess ? (restoredStuSess.qIdx || 0) : 0,
       studentShowGrid: false,
+      studentListenView: 'single', // 'single' | 'omr' (Phiếu tô nhanh 1->30 cho file nghe liền mạch)
+      studentAutoFollowListen: true,
       studentReviewFilter: 'wrong',
       studentTabWarn: false,
       studentHistoryCode: '',
@@ -1900,6 +2310,11 @@
       const rQs = qs.filter((x) => x.section === 'reading');
       const lPts = lQs.reduce((s, x) => s + (Number(x.points) || 0), 0);
       const rPts = rQs.reduce((s, x) => s + (Number(x.points) || 0), 0);
+      const lMin = Number(ex.listeningMinutes ?? 40);
+      const rMin = Number(ex.readingMinutes ?? 60);
+      const gapSec = Number(ex.listeningGapSec ?? 10);
+      const autoPlay = ex.listeningAutoPlay !== false;
+      const lWithIdx = qs.map((item, idx) => ({ item, idx })).filter(({ item }) => item.section === 'listening');
       const filteredNav = qs
         .map((item, idx) => ({ item, idx }))
         .filter(({ item }) => state.editingSectionFilter === 'all' || item.section === state.editingSectionFilter);
@@ -1910,8 +2325,8 @@
             <!-- Header -->
             <div class="tce-gradient flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 text-white">
               <div>
-                <h2 class="text-base font-extrabold">🛠 Trình xây dựng đề thi TOPIK I Siêu nhanh</h2>
-                <p class="text-xs text-blue-100">Soạn trực tiếp với mẫu chuẩn · Dán nguyên đề & bảng tô đáp án 1→70 · Tải Excel/Word/PDF/MP3</p>
+                <h2 class="text-base font-extrabold">🛠 Trình xây dựng đề thi TOPIK I — Nghe 40p liền mạch &amp; Đọc 60p</h2>
+                <p class="text-xs text-blue-100">Tải file nghe liền mạch 40 phút + bộ đáp án Nghe (10s/câu) · Phần Đọc 60 phút soạn chi tiết / dán nhanh / Excel-Word-PDF</p>
               </div>
               <div class="flex items-center gap-2">
                 <button data-action="auto-balance-pts" class="rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-amber-200 hover:bg-white/25" title="Tự chia điểm chuẩn 100đ Nghe + 100đ Đọc">⚖ Chuẩn 100/100đ</button>
@@ -1920,14 +2335,15 @@
               </div>
             </div>
 
-            <!-- Metadata + 3 Mode Switcher -->
+            <!-- Metadata + 4 Mode Switcher -->
             <div class="border-b border-slate-200 bg-slate-50 px-5 py-3 space-y-2.5">
               <div class="grid grid-cols-1 gap-2 md:grid-cols-12">
-                <input id="ebTitle" value="${esc(ex.title)}" placeholder="Tên đề thi TOPIK I * (VD: Đề thi thử TOPIK I — Kỳ 97)" class="md:col-span-5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
+                <input id="ebTitle" value="${esc(ex.title)}" placeholder="Tên đề thi TOPIK I * (VD: Đề thi thử TOPIK I — Kỳ 97)" class="md:col-span-4 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
                 <input id="ebCode" value="${esc(ex.code)}" placeholder="Mã đề" class="md:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm" />
-                <div class="md:col-span-2 flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1">
-                  <span class="text-[11px] font-semibold text-slate-400">Phút:</span>
-                  <input id="ebDur" type="number" value="${ex.durationMinutes}" class="w-full text-sm font-extrabold text-blue-800 focus:outline-none" />
+                <div class="md:col-span-3 flex items-center justify-between gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]">
+                  <label class="flex items-center gap-1 font-bold text-blue-700">🎧 Nghe:<input id="ebListenMin" type="number" min="0" max="120" value="${lMin}" class="w-10 rounded border px-1 text-center font-extrabold" />p</label>
+                  <span class="text-slate-300">+</span>
+                  <label class="flex items-center gap-1 font-bold text-purple-700">📖 Đọc:<input id="ebReadMin" type="number" min="0" max="120" value="${rMin}" class="w-10 rounded border px-1 text-center font-extrabold" />p</label>
                 </div>
                 <div class="md:col-span-3 flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-bold">
                   <span class="${lPts === 100 ? 'text-emerald-700' : 'text-blue-700'}">🎧 ${lQs.length}c (${lPts}đ)</span>
@@ -1938,18 +2354,130 @@
 
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap gap-1.5">
-                  <button data-eb-mode="detail" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'detail' ? 'bg-tce-deep text-white shadow' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}">✍️ 1. Soạn từng câu (Nhanh)</button>
-                  <button data-eb-mode="quick" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'quick' ? 'bg-tce-deep text-white shadow' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}">⚡ 2. Dán nhanh đề & Bảng đáp án</button>
-                  <button data-eb-mode="upload" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'upload' ? 'bg-tce-deep text-white shadow' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}">📂 3. Tải file & Cài đặt 2 giọng</button>
+                  <button data-eb-mode="listening" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'listening' ? 'bg-blue-600 text-white shadow' : 'border border-blue-200 bg-white text-blue-800 hover:bg-blue-50'}">🎧 1. Phần Nghe (${lMin}p &amp; File MP3)</button>
+                  <button data-eb-mode="detail" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'detail' ? 'bg-purple-700 text-white shadow' : 'border border-purple-200 bg-white text-purple-800 hover:bg-purple-50'}">📖 2. Phần Đọc (${rMin}p) &amp; Chi tiết</button>
+                  <button data-eb-mode="quick" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'quick' ? 'bg-tce-deep text-white shadow' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}">⚡ 3. Dán nhanh đề &amp; Bảng đáp án</button>
+                  <button data-eb-mode="upload" class="rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition ${state.builderMode === 'upload' ? 'bg-tce-deep text-white shadow' : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'}">📂 4. Tải Excel / Word / PDF &amp; 2 Giọng</button>
                 </div>
-                <button data-action="gen-70" class="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100">✨ Tạo nhanh khung 70 câu TOPIK I</button>
+                <button data-action="gen-70" class="rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-100">✨ Tạo khung 70 câu chuẩn</button>
               </div>
 
               ${state.builderFeedback ? `<div class="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-800">${esc(state.builderFeedback)}</div>` : ''}
             </div>
 
-            <!-- MODE 1: DETAILED QUESTION EDITOR (OPTIMIZED) -->
-            ${state.builderMode === 'detail' ? `
+            <!-- MODE 0: DEDICATED 40-MIN CONTINUOUS LISTENING BUILDER -->
+            ${state.builderMode === 'listening' ? `
+              <div class="flex-1 space-y-4 overflow-y-auto p-5">
+                <!-- Bước 1: Tải file nghe liền mạch 40 phút -->
+                <div class="rounded-2xl border-2 border-blue-200 bg-blue-50/60 p-4 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 class="text-sm font-extrabold text-blue-950">🎵 Bước 1 · Tải File Nghe liền mạch (${lMin} phút) &amp; Cài đặt tự động phát</h3>
+                      <p class="text-xs text-slate-600">Khi bắt đầu thi, file nghe sẽ <strong>chủ động bật liền mạch ${lMin} phút</strong> và dừng <strong>${gapSec} giây</strong> sau mỗi câu (nếu có đánh mốc hoặc đọc tự động) để học sinh chọn đáp án trên điện thoại.</p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <label class="cursor-pointer rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-blue-700">
+                        📂 ${ex.listeningAudioName ? 'Đổi File Nghe MP3/WAV' : 'Tải File Nghe 40 phút (.mp3/.wav)'}
+                        <input id="impAudioMain" type="file" accept="audio/*" class="hidden" />
+                      </label>
+                      ${ex.listeningAudioUrl ? `<button type="button" data-action="remove-exam-audio" class="rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50">🗑 Gỡ file</button>` : ''}
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-1 gap-3 md:grid-cols-12">
+                    <div class="md:col-span-6">
+                      <label class="mb-1 block text-[11px] font-bold text-slate-600">🔗 Hoặc dán Link MP3 trực tuyến (tùy chọn — để phát đồng thời trên cả điện thoại HS)</label>
+                      <input id="ebAudioLink" value="${esc(ex.listeningAudioLink || '')}" placeholder="https://.../de-nghe-topik1-40phut.mp3" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-500 focus:outline-none" />
+                    </div>
+                    <div class="md:col-span-3">
+                      <label class="mb-1 block text-[11px] font-bold text-slate-600">⏱ Thời gian chọn đáp án sau mỗi câu</label>
+                      <div class="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5">
+                        <input id="ebListenGap" type="number" min="3" max="60" value="${gapSec}" class="w-full text-sm font-extrabold text-blue-800 focus:outline-none" />
+                        <span class="text-xs font-bold text-slate-500">giây</span>
+                      </div>
+                    </div>
+                    <label class="md:col-span-3 flex cursor-pointer items-center gap-2 rounded-xl border border-blue-200 bg-white px-3 py-2 text-xs font-bold text-blue-900">
+                      <input id="ebAutoPlay" type="checkbox" ${autoPlay ? 'checked' : ''} class="h-4 w-4 accent-blue-600" />
+                      🔊 Chủ động bật file nghe ngay khi bắt đầu thi
+                    </label>
+                  </div>
+
+                  ${(ex.listeningAudioUrl || ex.listeningAudioLink) ? `
+                    <div class="rounded-xl border border-blue-200 bg-white p-3 space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span class="font-extrabold text-emerald-700">✓ Đã gắn file nghe: ${esc(ex.listeningAudioName || ex.listeningAudioLink)}</span>
+                        <span class="text-[11px] text-slate-500">Bấm ▶ nghe thử và bấm nút <strong>"📍 Lấy giây"</strong> ở bảng câu hỏi bên dưới nếu muốn tự dừng ${gapSec}s sau từng câu!</span>
+                      </div>
+                      <audio id="ebListenPreview" controls class="w-full h-10"></audio>
+                    </div>
+                  ` : `
+                    <div class="rounded-xl border border-dashed border-blue-300 bg-white/80 px-3.5 py-2.5 text-xs text-slate-600">
+                      💡 Chưa tải file MP3: giáo viên bấm nút <strong>"📂 Tải File Nghe 40 phút"</strong> ở trên để tải file nghe có sẵn. (Nếu không tải MP3, hệ thống vẫn tự đọc liền mạch 2 giọng Nam–Nữ theo nội dung hội thoại và tự đếm ngược <strong>${gapSec} giây</strong> sau mỗi câu!).
+                    </div>
+                  `}
+                </div>
+
+                <!-- Bước 2: Xây dựng bộ đề chọn đáp án theo file nghe -->
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 class="text-sm font-extrabold text-slate-900">📝 Bước 2 · Xây dựng bộ câu hỏi &amp; đáp án theo file nghe (${lWithIdx.length} câu · ${lPts} điểm)</h3>
+                      <p class="text-xs text-slate-500">Học sinh sẽ chọn đáp án ①②③④ trên điện thoại theo file nghe này. Nhập nội dung 4 đáp án, bấm chọn đáp án đúng màu xanh lá.</p>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <button type="button" data-action="gen-listen-30" class="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white shadow hover:bg-emerald-700">✨ Tạo nhanh 30 câu Nghe (100đ)</button>
+                      <button type="button" data-add-q="listening" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700">+ Thêm câu Nghe</button>
+                    </div>
+                  </div>
+
+                  <!-- Dán chuỗi đáp án nhanh cho phần Nghe -->
+                  <div class="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 p-2.5">
+                    <span class="text-xs font-bold text-slate-600">⚡ Điền nhanh đáp án đúng 1→${lWithIdx.length}:</span>
+                    <input id="ebListenKeyStr" value="${esc(state.builderListenKeyString || '')}" placeholder="VD: 2134124321... (30 số 1-4 hoặc A-D)" class="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs font-bold uppercase focus:border-emerald-500 focus:outline-none" />
+                    <button type="button" data-action="apply-listen-key-str" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700">Áp dụng đáp án Nghe</button>
+                  </div>
+
+                  ${lWithIdx.length === 0 ? `
+                    <div class="rounded-xl border border-dashed border-slate-300 py-8 text-center text-xs text-slate-500">
+                      Chưa có câu hỏi phần Nghe nào. Hãy bấm <strong>"✨ Tạo nhanh 30 câu Nghe (100đ)"</strong> ở trên để khởi tạo ngay bộ 30 câu chuẩn TOPIK I!
+                    </div>
+                  ` : `
+                    <div class="space-y-2.5">
+                      ${lWithIdx.map(({ item, idx }) => `
+                        <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-2">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span class="rounded-lg bg-blue-600 px-2.5 py-0.5 text-xs font-extrabold text-white">Câu ${item.number}</span>
+                              <label class="flex items-center gap-1 text-[11px] font-bold text-slate-600">Điểm:
+                                <input data-lq-pts="${idx}" type="number" min="1" max="20" value="${item.points}" class="w-12 rounded border border-slate-300 bg-white px-1 py-0.5 text-center font-extrabold" />
+                              </label>
+                              <label class="flex items-center gap-1 text-[11px] font-semibold text-indigo-700" title="Tùy chọn: Mốc giây kết thúc câu trong file MP3 để tự dừng ${gapSec}s chọn đáp án">
+                                ⏱ Mốc hết câu (giây):
+                                <input data-lq-end="${idx}" type="number" min="0" value="${item.audioEndSec ?? ''}" placeholder="Tự do" class="w-16 rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-center font-mono text-xs" />
+                              </label>
+                              ${(ex.listeningAudioUrl || ex.listeningAudioLink) ? `<button type="button" data-mark-end-sec="${idx}" class="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100">📍 Lấy giây đang phát</button>` : ''}
+                              ${item.imageUrl ? `<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">🖼 Có ảnh</span>` : ''}
+                            </div>
+                            <div class="flex items-center gap-1.5">
+                              <button type="button" data-edit-q-detail="${idx}" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100">✏️ Ảnh / Script / Giải thích</button>
+                            </div>
+                          </div>
+                          <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
+                            ${OPT_SYM.map((sym, oi) => `
+                              <div class="flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${item.correctOption === oi ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 bg-white'}">
+                                <button type="button" data-grid-ans="${idx}:${oi}" class="h-6 w-6 shrink-0 rounded font-extrabold text-xs ${item.correctOption === oi ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">${sym}</button>
+                                <input data-lq-opt="${idx}:${oi}" value="${esc(item.options[oi] || '')}" placeholder="Đáp án ${sym}" class="font-kr w-full bg-transparent text-xs focus:outline-none" />
+                              </div>
+                            `).join('')}
+                          </div>
+                        </div>
+                      `).join('')}
+                    </div>
+                  `}
+                </div>
+              </div>
+            ` : state.builderMode === 'detail' ? `
+              <!-- MODE 1: DETAILED QUESTION EDITOR (PHẦN ĐỌC 60P & CHI TIẾT TỪNG CÂU — GIỮ NGUYÊN CÁCH SOẠN NHANH) -->
               <div class="flex min-h-0 flex-1 overflow-hidden">
                 <!-- Left Question Navigator -->
                 <div class="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50">
@@ -2224,19 +2752,29 @@
                       <option value="all" ${selClsId === 'all' ? 'selected' : ''}>Tất cả học sinh trung tâm (${data.students.length} HS)</option>
                     </select>
                   </div>
-                  <div>
-                    <label class="mb-1 block text-xs font-semibold text-slate-600">3. Thời gian chuẩn TOPIK I (phút)</label>
-                    <input id="crDur" type="number" min="5" max="180" value="${state.createDuration}" class="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-extrabold text-blue-800" />
+                  <div class="grid grid-cols-3 gap-2">
+                    <div>
+                      <label class="mb-1 block text-[11px] font-bold text-blue-700">🎧 Nghe (p)</label>
+                      <input id="crListenMin" type="number" min="0" max="120" value="${state.createListeningMin}" class="w-full rounded-xl border border-blue-200 px-2.5 py-2 text-center text-sm font-extrabold text-blue-800" />
+                    </div>
+                    <div>
+                      <label class="mb-1 block text-[11px] font-bold text-purple-700">📖 Đọc (p)</label>
+                      <input id="crReadMin" type="number" min="0" max="120" value="${state.createReadingMin}" class="w-full rounded-xl border border-purple-200 px-2.5 py-2 text-center text-sm font-extrabold text-purple-800" />
+                    </div>
+                    <div>
+                      <label class="mb-1 block text-[11px] font-bold text-amber-700">⏱ Nghỉ/câu</label>
+                      <input id="crListenGap" type="number" min="3" max="60" value="${state.createListeningGap}" class="w-full rounded-xl border border-amber-200 px-2.5 py-2 text-center text-sm font-extrabold text-amber-800" title="Số giây chọn đáp án sau mỗi câu nghe" />
+                    </div>
                   </div>
                 </div>
                 <div class="rounded-xl border border-blue-100 bg-blue-50/70 p-3">
-                  <div class="mb-2 text-[11px] font-extrabold text-blue-900">⏱ Chọn nhanh mốc thời gian chuẩn TOPIK I:</div>
+                  <div class="mb-2 text-[11px] font-extrabold text-blue-900">⏱ Chọn nhanh cấu trúc thời gian chuẩn TOPIK I:</div>
                   <div class="flex flex-wrap gap-1.5">
                     ${[
-                      [100, '🇰🇷 Chuẩn TOPIK I (100p = 40p Nghe + 60p Đọc)'],
-                      [40, '🎧 Chỉ Nghe (40p)'],
+                      [100, '🇰🇷 Chuẩn TOPIK I (40p Nghe liền mạch + 60p Đọc)'],
+                      [40, '🎧 Chỉ Nghe liền mạch (40p)'],
                       [60, '📖 Chỉ Đọc (60p)'],
-                      [20, '⚡ Test nhanh (20p)'],
+                      [20, '⚡ Test nhanh (8p Nghe + 12p Đọc)'],
                     ].map(([m, lb]) => `
                       <button type="button" data-dur-preset="${m}" class="rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${Number(state.createDuration) === m ? 'border-blue-600 bg-blue-600 text-white shadow-sm' : 'border-blue-200 bg-white text-blue-800 hover:bg-blue-100'}">${lb}</button>
                     `).join('')}
@@ -2244,7 +2782,7 @@
                 </div>
                 <label class="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 p-3 text-xs font-medium text-slate-700">
                   <input id="crAudio" type="checkbox" ${state.createAllowAudio ? 'checked' : ''} class="h-4 w-4" />
-                  Cho phép học sinh tự phát âm thanh phần Nghe trên điện thoại
+                  🔊 Chủ động tự bật File Nghe ngay khi bấm Bắt đầu thi (và cho phép ĐT học sinh phát đồng bộ)
                 </label>
                 <button data-action="create-room" class="w-full rounded-xl bg-blue-600 py-3 text-sm font-extrabold text-white shadow hover:bg-blue-700">+ Tạo phòng thi & Lấy Mã QR cho học sinh</button>
               </div>
@@ -2285,8 +2823,12 @@
       }
 
       const participants = (data.participantsMap[room.roomCode] || []).slice().sort((a, b) => a.studentCode.localeCompare(b.studentCode));
+      const roomExam = data.exams.find((e) => e.id === room.examId);
       const rem = getRemainingSeconds(room);
-      const phase = getTopikPhaseInfo(room, rem);
+      const curPhase = getRoomPhase(room, roomExam);
+      const phase = getTopikPhaseInfo(room, rem, roomExam);
+      const hasReadingAfter = Number(room.readingMinutes ?? 60) > 0 && roomExam && roomExam.questions.some((q) => q.section === 'reading');
+      const gapSec = Number(room.listeningGapSec ?? (roomExam && roomExam.listeningGapSec) ?? 10);
       const joinUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
       const submittedCount = participants.filter((p) => p.status === 'submitted' || p.status === 'force_submitted').length;
       const warnCount = participants.filter((p) => (p.tabLeaveCount || 0) > 0).length;
@@ -2340,9 +2882,12 @@
               </div>
 
               <div class="mt-4 flex flex-wrap gap-2 border-t border-slate-100 pt-4">
-                ${room.status === 'waiting' ? `<button data-room-cmd="start" class="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-emerald-700">▶ Bắt đầu làm bài</button>` : ''}
+                ${room.status === 'waiting' ? `<button data-room-cmd="start" class="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-emerald-700">${curPhase === 'listening' ? `▶ Bắt đầu thi (Tự bật File Nghe ${room.listeningMinutes || 40}p)` : '▶ Bắt đầu làm bài'}</button>` : ''}
                 ${room.status === 'running' ? `<button data-room-cmd="pause" class="rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-white">⏸ Tạm dừng</button>` : ''}
                 ${room.status === 'paused' ? `<button data-room-cmd="resume" class="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white">▶ Tiếp tục</button>` : ''}
+                ${(room.status === 'running' || room.status === 'paused') && curPhase === 'listening' && hasReadingAfter ? `
+                  <button data-room-cmd="next-reading" class="rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-extrabold text-white shadow hover:bg-purple-700">📖 Chuyển sang Phần Đọc (${room.readingMinutes || 60}p)</button>
+                ` : ''}
                 ${(room.status === 'running' || room.status === 'paused') ? `
                   <button data-room-cmd="add5" class="rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-700">+5 phút</button>
                   <button data-room-cmd="force-all" class="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-rose-700">⏹ Thu bài đồng loạt</button>
@@ -2354,6 +2899,51 @@
               </div>
             </div>
           </div>
+
+          ${curPhase === 'listening' && room.status !== 'ended' && room.status !== 'reviewing' ? `
+            <!-- BẢNG ĐIỀU KHIỂN FILE NGHE LIỀN MẠCH 40 PHÚT & 10 GIÂY CHỌN ĐÁP ÁN -->
+            <div class="rounded-2xl border-2 border-blue-200 bg-blue-50/70 p-4 shadow-sm space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="text-xs font-extrabold text-blue-950">🎧 Trình phát File Nghe liền mạch (${room.listeningMinutes || 40} phút · ${gapSec} giây chọn đáp án/câu)</div>
+                  <div data-cont-status class="text-xs font-semibold text-blue-700">
+                    ${contListen.active && contListen.roomCode === room.roomCode
+                      ? esc(contListen.statusText || '🔊 Đang phát File Nghe liền mạch...')
+                      : roomExam && (roomExam.listeningAudioName || roomExam.listeningAudioLink)
+                        ? `Sẵn sàng tự động phát file: ${esc(roomExam.listeningAudioName || roomExam.listeningAudioLink)} khi bấm Bắt đầu thi`
+                        : 'Sẵn sàng tự động đọc liền mạch 2 giọng Nam–Nữ Câu 1→30 (+10 giây chọn đáp án/câu) khi bấm Bắt đầu thi'}
+                  </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  ${room.status === 'running' ? `
+                    <button data-action="teacher-play-cont-listen" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-extrabold text-white shadow hover:bg-blue-700">${contListen.active && contListen.roomCode === room.roomCode ? '🔄 Phát lại từ đầu' : '🔊 Bật File Nghe ngay'}</button>
+                    ${contListen.active && contListen.roomCode === room.roomCode ? `
+                      <button data-action="teacher-toggle-cont-listen" class="rounded-xl border border-blue-300 bg-white px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100">${contListen.paused ? '▶ Tiếp tục nghe' : '⏸ Tạm dừng nghe'}</button>
+                      ${contListen.mode === 'mp3' ? `<button data-action="teacher-trigger-gap" class="rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-600">⏱ Đếm ${gapSec}s chọn đáp án</button>` : ''}
+                    ` : ''}
+                  ` : ''}
+                </div>
+              </div>
+
+              ${contListen.active && contListen.roomCode === room.roomCode && contListen.mode === 'mp3' ? `
+                <div class="space-y-1">
+                  <div class="flex justify-between text-[11px] font-bold text-blue-900">
+                    <span>Tiến độ file nghe liền mạch</span>
+                    <span data-cont-time class="font-mono">${fmtSec(contListen.audio ? contListen.audio.currentTime : 0)} / ${fmtSec(contListen.audio && isFinite(contListen.audio.duration) ? contListen.audio.duration : (room.listeningMinutes || 40) * 60)}</span>
+                  </div>
+                  <div class="h-2.5 overflow-hidden rounded-full bg-blue-200"><div data-cont-bar class="h-full rounded-full bg-blue-600 transition-all" style="width:0%"></div></div>
+                </div>
+              ` : ''}
+
+              <div data-gap-box class="${contListen.gapLeft > 0 ? '' : 'hidden'} rounded-xl border-2 border-amber-400 bg-amber-50 p-3 space-y-1.5">
+                <div class="flex items-center justify-between text-xs font-extrabold text-amber-950">
+                  <span>⏱ HỌC SINH ĐANG CHỌN ĐÁP ÁN ${contListen.currentQNum ? `(CÂU ${contListen.currentQNum})` : ''}</span>
+                  <span class="font-mono text-lg text-amber-700"><span data-gap-sec>${contListen.gapLeft}</span> giây</span>
+                </div>
+                <div class="h-2 overflow-hidden rounded-full bg-amber-200"><div data-gap-bar class="h-full rounded-full bg-amber-500 transition-all" style="width:100%"></div></div>
+              </div>
+            </div>
+          ` : ''}
 
           <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
             <div class="flex items-center justify-between border-b border-slate-200 px-5 py-3 text-sm font-bold text-slate-900">
@@ -3057,15 +3647,37 @@
           `;
         }
 
-        // 3. Active Mobile Exam Taking Screen
-        const q = exam.questions[state.studentQIdx] || exam.questions[0];
+        // 3. Active Mobile Exam Taking Screen (Tách chuẩn Phần 1: Nghe liền mạch 40p & Phần 2: Đọc 60p)
+        const curPhase = getRoomPhase(room, exam);
+        const listeningQs = exam.questions.filter((x) => x.section === 'listening');
+        const readingQs = exam.questions.filter((x) => x.section === 'reading');
+        const activeSectionQs = curPhase === 'listening'
+          ? (listeningQs.length ? listeningQs : exam.questions)
+          : (readingQs.length ? readingQs : exam.questions);
+
+        // Bảo đảm chỉ số câu đang xem thuộc đúng phần thi hiện tại (Nghe hoặc Đọc)
+        let curQ = exam.questions[state.studentQIdx];
+        if (!curQ || !activeSectionQs.some((x) => x.number === curQ.number)) {
+          curQ = activeSectionQs[0] || exam.questions[0];
+          const fixedIdx = exam.questions.findIndex((x) => x.number === curQ.number);
+          if (fixedIdx >= 0) state.studentQIdx = fixedIdx;
+        }
+        const q = curQ;
+        const idxInPhase = Math.max(0, activeSectionQs.findIndex((x) => x.number === q.number));
         const ansCount = Object.keys(me.answers || {}).length;
+        const phaseAnsCount = activeSectionQs.filter((x) => me.answers[x.number] !== undefined).length;
         const rem = getRemainingSeconds(room);
-        const phase = getTopikPhaseInfo(room, rem);
+        const phase = getTopikPhaseInfo(room, rem, exam);
+        const gapSec = Number(room.listeningGapSec ?? exam.listeningGapSec ?? 10);
+        const syncedCue = room.listeningCue && (Date.now() - (room.listeningCue.updatedAt || 0) < 15000) ? room.listeningCue : null;
+        const liveGapLeft = contListen.gapLeft > 0 ? contListen.gapLeft : (syncedCue && syncedCue.gapLeft > 0 ? syncedCue.gapLeft : 0);
+        const liveGapTotal = contListen.gapLeft > 0 ? contListen.gapTotal : (syncedCue && syncedCue.gapTotal ? syncedCue.gapTotal : gapSec);
+        const liveQNum = contListen.currentQNum || (syncedCue && syncedCue.qNumber) || null;
+        const hasAudioOnPhone = contListen.active && contListen.roomCode === room.roomCode;
 
         return `
           <div class="mx-auto flex min-h-screen max-w-lg flex-col bg-slate-50 pb-20">
-            ${room.status === 'paused' ? `<div class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/85 p-6 text-center text-white backdrop-blur"><div class="text-5xl">⏸</div><h3 class="mt-3 text-xl font-extrabold">Giáo viên đang tạm dừng phòng thi</h3><p class="mt-2 text-sm text-slate-300">Thời gian được giữ nguyên cho đến khi giáo viên bấm Tiếp tục.</p></div>` : ''}
+            ${room.status === 'paused' ? `<div class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-900/85 p-6 text-center text-white backdrop-blur"><div class="text-5xl">⏸</div><h3 class="mt-3 text-xl font-extrabold">Giáo viên đang tạm dừng phòng thi</h3><p class="mt-2 text-sm text-slate-300">Thời gian &amp; file nghe được giữ nguyên cho đến khi giáo viên bấm Tiếp tục.</p></div>` : ''}
 
             <div class="tce-gradient sticky top-0 z-20 px-4 py-3 text-white shadow">
               <div class="flex items-center justify-between gap-2">
@@ -3073,83 +3685,167 @@
                   <span id="studentExamTimer" class="font-mono text-lg font-extrabold text-amber-300">${fmtSec(rem)}</span>
                   <span class="h-2 w-2 rounded-full ${state.cloudStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-300 animate-pulse'}" title="Trạng thái đồng bộ"></span>
                 </div>
-                <span class="text-xs font-bold">${ansCount}/${exam.questions.length} câu</span>
+                <span class="text-xs font-bold">${phaseAnsCount}/${activeSectionQs.length} câu (${curPhase === 'listening' ? 'Nghe' : 'Đọc'})</span>
                 <div class="flex gap-1.5">
                   <button data-action="toggle-grid" class="rounded-lg bg-white/15 px-2.5 py-1.5 text-xs font-bold">Phiếu câu</button>
                   <button data-action="student-submit" class="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950">Nộp bài</button>
                 </div>
               </div>
-              ${phase ? `<div id="studentExamPhase" class="mt-1 text-[10px] font-bold text-blue-100">${phase.label}</div>` : ''}
-              <div class="mt-1.5 h-1.5 rounded-full bg-white/20"><div class="h-1.5 rounded-full bg-amber-400" style="width:${Math.round((ansCount / exam.questions.length) * 100)}%"></div></div>
+              ${phase ? `<div id="studentExamPhase" class="mt-1 text-[11px] font-extrabold text-amber-200">${phase.label}</div>` : ''}
+              <div class="mt-1.5 h-1.5 rounded-full bg-white/20"><div class="h-1.5 rounded-full bg-amber-400" style="width:${Math.round((phaseAnsCount / Math.max(1, activeSectionQs.length)) * 100)}%"></div></div>
             </div>
 
             ${state.studentTabWarn ? `<div class="mx-4 mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">⚠ Cảnh báo: Hệ thống đã báo về máy tính giáo viên bạn vừa rời màn hình thi (${me.tabLeaveCount} lần).</div>` : ''}
 
-            <div class="flex-1 space-y-4 p-4">
-              <div class="flex items-center justify-between">
-                <span class="rounded-full px-3 py-1 text-xs font-extrabold ${q.section === 'listening' ? 'bg-blue-100 text-blue-800' : 'bg-purple-100 text-purple-800'}">
-                  Câu ${q.number} · ${q.section === 'listening' ? '🎧 듣기 Nghe' : '📖 읽기 Đọc'}
-                </span>
-                <span class="rounded-lg bg-slate-200 px-2.5 py-1 text-xs font-bold">${q.points} điểm</span>
-              </div>
-
-              ${q.section === 'listening' ? `
-                <!-- PHẦN NGHE: Ẩn toàn bộ chữ đề bài / hội thoại / script để học sinh chỉ NGHE và chọn đáp án -->
-                <div class="rounded-2xl border-2 border-blue-200 bg-blue-50 p-4 text-center shadow-sm">
-                  <div class="text-xs font-extrabold uppercase tracking-wider text-blue-700">🎧 Phần Nghe (듣기) · Câu ${q.number}</div>
-                  <p class="mt-1 text-xs font-medium text-slate-600">Hãy lắng nghe hội thoại 2 giọng Nam/Nữ và chọn 1 đáp án đúng bên dưới (① ② ③ ④). Nội dung chữ được ẩn trong khi thi.</p>
-                  <div data-audio-status class="${state.audioStatusText ? '' : 'hidden'} mt-2 rounded-lg bg-white px-3 py-1.5 text-xs font-extrabold text-blue-800 shadow-sm">${esc(state.audioStatusText)}</div>
-                  ${room.allowStudentAudio ? `
-                    <div class="mt-3 flex justify-center gap-2">
-                      <button data-play-listen-q="${q.number}" class="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-md active:scale-95 hover:bg-blue-700">
-                        🔊 Nghe câu ${q.number}
-                      </button>
-                      <button data-action="stop-audio" class="rounded-xl border border-blue-200 bg-white px-3.5 py-2.5 text-xs font-bold text-blue-800 hover:bg-blue-100">⏹ Dừng</button>
+            <div class="flex-1 space-y-3.5 p-4">
+              ${curPhase === 'listening' ? `
+                <!-- BANNER FILE NGHE LIỀN MẠCH 40 PHÚT + 10 GIÂY CHỌN ĐÁP ÁN -->
+                <div class="rounded-2xl border-2 border-blue-200 bg-blue-50 p-3.5 shadow-sm space-y-2.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-extrabold text-blue-900">🎧 File Nghe liền mạch ${room.listeningMinutes || 40} phút</span>
+                    <div class="flex rounded-lg bg-white p-0.5 text-[11px] font-bold border border-blue-200">
+                      <button type="button" data-stu-lview="single" class="rounded-md px-2 py-1 ${state.studentListenView === 'single' ? 'bg-blue-600 text-white' : 'text-blue-700'}">Từng câu</button>
+                      <button type="button" data-stu-lview="omr" class="rounded-md px-2 py-1 ${state.studentListenView === 'omr' ? 'bg-blue-600 text-white' : 'text-blue-700'}">Phiếu tô 1→${activeSectionQs.length}</button>
                     </div>
+                  </div>
+
+                  ${contListen.needsUserGesture ? `
+                    <button type="button" data-action="student-unlock-audio" class="w-full animate-pulse rounded-xl bg-emerald-600 py-3 text-sm font-extrabold text-white shadow-lg hover:bg-emerald-700">
+                      🔊 BẤM ĐỂ BẬT TIẾNG FILE NGHE ${room.listeningMinutes || 40} PHÚT NGAY
+                    </button>
                   ` : `
-                    <div class="mt-3 rounded-xl bg-white/80 px-3 py-2 text-xs font-bold text-blue-900">🔊 Nghe theo loa phát chung của giáo viên trên lớp</div>
+                    <div data-cont-status class="rounded-xl bg-white px-3 py-2 text-xs font-bold text-blue-800 shadow-sm">
+                      ${hasAudioOnPhone
+                        ? esc(contListen.statusText || '🔊 Đang phát File Nghe liền mạch...')
+                        : syncedCue && syncedCue.statusText
+                          ? `🔊 Loa phòng thi: ${esc(syncedCue.statusText)}${syncedCue.audioTime ? ` (${fmtSec(syncedCue.audioTime)} / ${fmtSec(syncedCue.audioDuration || 2400)})` : ''}`
+                          : '🔊 File nghe liền mạch 40 phút đang phát — Hãy lắng nghe và chọn đáp án ①②③④ bên dưới!'}
+                    </div>
                   `}
+
+                  ${hasAudioOnPhone && contListen.mode === 'mp3' ? `
+                    <div class="space-y-1">
+                      <div class="flex justify-between text-[10px] font-bold text-blue-800">
+                        <span>Tiến độ file nghe</span>
+                        <span data-cont-time class="font-mono">${fmtSec(contListen.audio ? contListen.audio.currentTime : 0)} / ${fmtSec(contListen.audio && isFinite(contListen.audio.duration) ? contListen.audio.duration : (room.listeningMinutes || 40) * 60)}</span>
+                      </div>
+                      <div class="h-2 overflow-hidden rounded-full bg-blue-200"><div data-cont-bar class="h-full rounded-full bg-blue-600 transition-all" style="width:0%"></div></div>
+                    </div>
+                  ` : ''}
+
+                  <!-- ĐỒNG HỒ ĐẾM NGƯỢC 10 GIÂY CHỌN ĐÁP ÁN -->
+                  <div data-gap-box class="${liveGapLeft > 0 ? '' : 'hidden'} rounded-xl border-2 border-amber-400 bg-amber-50 p-3 space-y-1.5 shadow-sm">
+                    <div class="flex items-center justify-between text-xs font-extrabold text-amber-950">
+                      <span>⏱ CHỌN ĐÁP ÁN ${liveQNum ? `CÂU ${liveQNum}` : ''} NGAY!</span>
+                      <span class="font-mono text-xl text-rose-600"><span data-gap-sec>${liveGapLeft}</span>s</span>
+                    </div>
+                    <div class="h-2.5 overflow-hidden rounded-full bg-amber-200"><div data-gap-bar class="h-full rounded-full bg-amber-500 transition-all" style="width:${liveGapTotal ? Math.round((liveGapLeft / liveGapTotal) * 100) : 100}%"></div></div>
+                  </div>
                 </div>
-                ${q.imageUrl ? `<div class="overflow-hidden rounded-2xl border bg-white p-2"><img src="${esc(q.imageUrl)}" alt="Minh họa câu ${q.number}" class="mx-auto max-h-60 rounded-xl object-contain" /></div>` : ''}
+
+                ${state.studentListenView === 'omr' ? `
+                  <!-- CHẾ ĐỘ PHIẾU TÔ NHANH 1 -> 30 (CỰC TIỆN KHI NGHE FILE MP3 LIỀN MẠCH 40 PHÚT) -->
+                  <div class="space-y-2">
+                    <div class="text-[11px] font-bold text-slate-500 text-center">Bấm trực tiếp ① ② ③ ④ cho từng câu theo tiến độ file nghe (nội dung chữ được ẩn khi thi)</div>
+                    ${activeSectionQs.map((item) => {
+                      const pickedOpt = me.answers[item.number];
+                      const isLive = liveQNum === item.number;
+                      return `
+                        <div class="rounded-2xl border-2 bg-white p-3 shadow-sm transition ${isLive ? 'border-blue-500 ring-2 ring-blue-200' : pickedOpt !== undefined ? 'border-emerald-200' : 'border-slate-200'}">
+                          <div class="mb-2 flex items-center justify-between">
+                            <span class="text-xs font-extrabold ${isLive ? 'text-blue-700' : 'text-slate-800'}">🎧 Câu ${item.number} ${isLive ? '<span class="ml-1 rounded bg-blue-600 px-1.5 py-0.5 text-[10px] text-white">Đang phát</span>' : ''}</span>
+                            <span class="text-[11px] font-bold ${pickedOpt !== undefined ? 'text-emerald-700' : 'text-slate-400'}">${pickedOpt !== undefined ? `Đã chọn ${OPT_SYM[pickedOpt]}` : 'Chưa chọn'}</span>
+                          </div>
+                          ${item.imageUrl ? `<img src="${esc(item.imageUrl)}" alt="Tranh câu ${item.number}" class="mb-2 mx-auto max-h-44 rounded-xl border object-contain" />` : ''}
+                          <div class="grid grid-cols-1 gap-1.5 ${item.options.every((o) => !o || o.length <= 14) ? 'grid-cols-2' : ''}">
+                            ${item.options.map((opt, oi) => {
+                              const sel = pickedOpt === oi;
+                              return `
+                                <button data-pick-opt="${oi}" data-q-num="${item.number}" class="flex items-center gap-2 rounded-xl border-2 px-3 py-2 text-left text-xs transition ${sel ? 'border-blue-600 bg-blue-600 font-bold text-white shadow' : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-blue-50'}">
+                                  <span class="font-extrabold text-sm">${OPT_SYM[oi]}</span>
+                                  <span class="font-kr truncate">${esc(opt || `Đáp án ${oi + 1}`)}</span>
+                                </button>
+                              `;
+                            }).join('')}
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : `
+                  <!-- CHẾ ĐỘ XEM TỪNG CÂU NGHE (ẨN HOÀN TOÀN CHỮ HỘI THOẠI) -->
+                  <div class="flex items-center justify-between">
+                    <span class="rounded-full bg-blue-100 px-3 py-1 text-xs font-extrabold text-blue-800">Câu ${q.number} · 🎧 듣기 Nghe</span>
+                    <span class="rounded-lg bg-slate-200 px-2.5 py-1 text-xs font-bold">${q.points} điểm</span>
+                  </div>
+                  ${q.imageUrl ? `<div class="overflow-hidden rounded-2xl border bg-white p-2"><img src="${esc(q.imageUrl)}" alt="Minh họa câu ${q.number}" class="mx-auto max-h-60 rounded-xl object-contain" /></div>` : ''}
+                  <div class="space-y-2.5">
+                    ${q.options.map((opt, idx) => {
+                      const sel = me.answers[q.number] === idx;
+                      return `
+                        <button data-pick-opt="${idx}" data-q-num="${q.number}" class="flex w-full items-center gap-3 rounded-2xl border-2 px-4 py-3.5 text-left transition ${sel ? 'border-blue-600 bg-blue-50 shadow-sm' : 'border-slate-200 bg-white'}">
+                          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-base font-extrabold ${sel ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[idx]}</span>
+                          <span class="font-kr text-[15px] font-medium">${esc(opt || `Đáp án ${OPT_SYM[idx]}`)}</span>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                `}
+
+                ${readingQs.length > 0 ? `
+                  <div class="rounded-xl border border-purple-200 bg-purple-50/70 px-3.5 py-2.5 text-center text-[11px] font-bold text-purple-800">
+                    🔒 Phần 2: Thi Đọc (${readingQs.length} câu · ${room.readingMinutes || 60} phút) sẽ tự động mở ngay khi hết Phần Nghe!
+                  </div>
+                ` : ''}
               ` : `
-                <!-- PHẦN ĐỌC: Hiển thị đầy đủ hướng dẫn, đoạn văn, hình ảnh và câu hỏi -->
+                <!-- PHẦN 2: THI ĐỌC (60 PHÚT — GIỮ NGUYÊN GIAO DIỆN HIỆN TẠI) -->
+                <div class="flex items-center justify-between">
+                  <span class="rounded-full bg-purple-100 px-3 py-1 text-xs font-extrabold text-purple-800">Câu ${q.number} · 📖 읽기 Đọc</span>
+                  <span class="rounded-lg bg-slate-200 px-2.5 py-1 text-xs font-bold">${q.points} điểm</span>
+                </div>
                 ${q.groupInstruction ? `<div class="font-kr rounded-xl bg-slate-200/60 px-3.5 py-2 text-xs font-semibold text-slate-700">${esc(q.groupInstruction)}</div>` : ''}
                 ${q.passage ? `<div class="font-kr whitespace-pre-line rounded-2xl border bg-white p-4 text-[15px] leading-relaxed shadow-sm">${esc(q.passage)}</div>` : ''}
                 ${q.imageUrl ? `<div class="overflow-hidden rounded-2xl border bg-white p-2"><img src="${esc(q.imageUrl)}" alt="Minh họa câu ${q.number}" class="mx-auto max-h-60 rounded-xl object-contain" /></div>` : ''}
                 <h3 class="font-kr text-base font-bold text-slate-900">${esc(q.prompt)}</h3>
+                <div class="space-y-2.5">
+                  ${q.options.map((opt, idx) => {
+                    const sel = me.answers[q.number] === idx;
+                    return `
+                      <button data-pick-opt="${idx}" data-q-num="${q.number}" class="flex w-full items-center gap-3 rounded-2xl border-2 px-4 py-3.5 text-left transition ${sel ? 'border-blue-600 bg-blue-50 shadow-sm' : 'border-slate-200 bg-white'}">
+                        <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-base font-extrabold ${sel ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[idx]}</span>
+                        <span class="font-kr text-[15px] font-medium">${esc(opt)}</span>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
               `}
+            </div>
 
-              <div class="space-y-2.5">
-                ${q.options.map((opt, idx) => {
-                  const sel = me.answers[q.number] === idx;
-                  return `
-                    <button data-pick-opt="${idx}" data-q-num="${q.number}" class="flex w-full items-center gap-3 rounded-2xl border-2 px-4 py-3.5 text-left transition ${sel ? 'border-blue-600 bg-blue-50 shadow-sm' : 'border-slate-200 bg-white'}">
-                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-base font-extrabold ${sel ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}">${OPT_SYM[idx]}</span>
-                      <span class="font-kr text-[15px] font-medium">${esc(opt)}</span>
-                    </button>
-                  `;
-                }).join('')}
+            ${!(curPhase === 'listening' && state.studentListenView === 'omr') ? `
+              <div class="fixed bottom-0 left-0 right-0 z-20 mx-auto flex max-w-lg items-center justify-between border-t bg-white px-4 py-3">
+                <button data-stu-nav="-1" ${idxInPhase === 0 ? 'disabled' : ''} class="rounded-xl border px-4 py-2.5 text-sm font-bold disabled:opacity-40">← Trước</button>
+                <span class="text-xs font-bold text-slate-500">${curPhase === 'listening' ? 'Nghe' : 'Đọc'} ${idxInPhase + 1}/${activeSectionQs.length}</span>
+                ${idxInPhase < activeSectionQs.length - 1
+                  ? `<button data-stu-nav="1" class="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white">Tiếp →</button>`
+                  : curPhase === 'listening' && readingQs.length > 0
+                    ? `<span class="rounded-xl bg-blue-50 px-3 py-2 text-xs font-bold text-blue-700">Chờ sang Đọc...</span>`
+                    : `<button data-action="student-submit" class="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white">Nộp bài ✓</button>`}
               </div>
-            </div>
-
-            <div class="fixed bottom-0 left-0 right-0 z-20 mx-auto flex max-w-lg items-center justify-between border-t bg-white px-4 py-3">
-              <button data-stu-nav="-1" ${state.studentQIdx === 0 ? 'disabled' : ''} class="rounded-xl border px-4 py-2.5 text-sm font-bold disabled:opacity-40">← Trước</button>
-              <span class="text-xs font-bold text-slate-500">${state.studentQIdx + 1}/${exam.questions.length}</span>
-              ${state.studentQIdx < exam.questions.length - 1
-                ? `<button data-stu-nav="1" class="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white">Tiếp →</button>`
-                : `<button data-action="student-submit" class="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white">Nộp bài ✓</button>`}
-            </div>
+            ` : ''}
 
             ${state.studentShowGrid ? `
               <div class="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60">
                 <div class="max-h-[75vh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-white p-5">
-                  <div class="mb-4 flex items-center justify-between"><h4 class="font-extrabold">Phiếu câu hỏi (${ansCount}/${exam.questions.length})</h4><button data-action="toggle-grid" class="rounded-lg bg-slate-100 px-3 py-1 text-xs font-bold">Đóng</button></div>
+                  <div class="mb-4 flex items-center justify-between"><h4 class="font-extrabold">Phiếu câu ${curPhase === 'listening' ? 'Phần Nghe' : 'Phần Đọc'} (${phaseAnsCount}/${activeSectionQs.length})</h4><button data-action="toggle-grid" class="rounded-lg bg-slate-100 px-3 py-1 text-xs font-bold">Đóng</button></div>
                   <div class="grid grid-cols-6 gap-2">
-                    ${exam.questions.map((item, i) => `
-                      <button data-stu-jump="${i}" class="flex h-11 flex-col items-center justify-center rounded-xl border text-xs font-bold ${i === state.studentQIdx ? 'border-blue-600 bg-blue-600 text-white' : me.answers[item.number] !== undefined ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50'}">
-                        <span>${item.number}</span>${me.answers[item.number] !== undefined ? `<span class="text-[10px]">${OPT_SYM[me.answers[item.number]]}</span>` : ''}
-                      </button>
-                    `).join('')}
+                    ${activeSectionQs.map((item) => {
+                      const realIdx = exam.questions.findIndex((x) => x.number === item.number);
+                      return `
+                        <button data-stu-jump="${realIdx}" class="flex h-11 flex-col items-center justify-center rounded-xl border text-xs font-bold ${realIdx === state.studentQIdx ? 'border-blue-600 bg-blue-600 text-white' : me.answers[item.number] !== undefined ? 'border-emerald-300 bg-emerald-50 text-emerald-800' : 'border-slate-200 bg-slate-50'}">
+                          <span>${item.number}</span>${me.answers[item.number] !== undefined ? `<span class="text-[10px]">${OPT_SYM[me.answers[item.number]]}</span>` : ''}
+                        </button>
+                      `;
+                    }).join('')}
                   </div>
                 </div>
               </div>
@@ -3322,6 +4018,37 @@
         }
       }
 
+      // Post-render Builder Audio Preview (<audio id="ebListenPreview">)
+      if (state.editingExam && state.builderMode === 'listening') {
+        const previewEl = document.getElementById('ebListenPreview');
+        const srcRef = (state.editingExam.listeningAudioLink && state.editingExam.listeningAudioLink.trim()) || state.editingExam.listeningAudioUrl;
+        if (previewEl && srcRef) {
+          resolveMedia(srcRef).then((resolved) => {
+            const curEl = document.getElementById('ebListenPreview');
+            if (curEl && resolved && curEl.src !== resolved) curEl.src = resolved;
+          });
+        }
+      }
+
+      // Tự động quản lý phát file nghe liền mạch 40 phút trên điện thoại học sinh khi phòng bắt đầu / tạm dừng / sang Phần Đọc
+      if (state.mode === 'student' && state.studentRoomCode && state.studentAttemptId) {
+        const stuRoom = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const stuExam = stuRoom && data.exams.find((e) => e.id === stuRoom.examId);
+        const stuMe = stuRoom && (data.participantsMap[stuRoom.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+        const isDone = stuMe && (stuMe.status === 'submitted' || stuMe.status === 'force_submitted');
+        if (stuRoom && stuExam && !isDone && stuRoom.status === 'running' && getRoomPhase(stuRoom, stuExam) === 'listening') {
+          if (stuExam.listeningAutoPlay !== false && stuRoom.allowStudentAudio && !contListen.active && !contListen.needsUserGesture) {
+            startContinuousListening(stuRoom, stuExam, 'student', false);
+          } else if (contListen.active && contListen.roomCode === stuRoom.roomCode && contListen.paused) {
+            resumeContinuousListening();
+          }
+        } else if (stuRoom && stuRoom.status === 'paused' && contListen.active && contListen.role === 'student') {
+          pauseContinuousListening();
+        } else if (contListen.active && contListen.role === 'student') {
+          stopContinuousListening();
+        }
+      }
+
       bindInputs();
     }
 
@@ -3330,9 +4057,33 @@
       const ex = state.editingExam;
       const t = document.getElementById('ebTitle'); if (t) ex.title = t.value;
       const c = document.getElementById('ebCode'); if (c) ex.code = c.value;
+      const lm = document.getElementById('ebListenMin');
+      const rm = document.getElementById('ebReadMin');
+      if (lm) ex.listeningMinutes = Math.max(0, Number(lm.value) || 0);
+      if (rm) ex.readingMinutes = Math.max(0, Number(rm.value) || 0);
+      if (lm || rm) ex.durationMinutes = (ex.listeningMinutes ?? 40) + (ex.readingMinutes ?? 60);
       const d = document.getElementById('ebDur'); if (d) ex.durationMinutes = Number(d.value) || 100;
+      const lg = document.getElementById('ebListenGap'); if (lg) ex.listeningGapSec = Math.max(3, Math.min(60, Number(lg.value) || 10));
+      const ap = document.getElementById('ebAutoPlay'); if (ap) ex.listeningAutoPlay = ap.checked;
+      const al = document.getElementById('ebAudioLink'); if (al) ex.listeningAudioLink = al.value.trim();
+      const lks = document.getElementById('ebListenKeyStr'); if (lks) state.builderListenKeyString = lks.value;
       const qp = document.getElementById('ebQuickPaste'); if (qp) state.builderPasteText = qp.value;
       const ks = document.getElementById('ebKeyStr'); if (ks) state.builderKeyString = ks.value;
+
+      // Đồng bộ các ô nhập trực tiếp trong bảng Phần Nghe 40p
+      document.querySelectorAll('[data-lq-opt]').forEach((inp) => {
+        const [qi, oi] = inp.dataset.lqOpt.split(':').map(Number);
+        if (ex.questions[qi] && ex.questions[qi].options) ex.questions[qi].options[oi] = inp.value;
+      });
+      document.querySelectorAll('[data-lq-pts]').forEach((inp) => {
+        const qi = Number(inp.dataset.lqPts);
+        if (ex.questions[qi]) ex.questions[qi].points = Number(inp.value) || 3;
+      });
+      document.querySelectorAll('[data-lq-end]').forEach((inp) => {
+        const qi = Number(inp.dataset.lqEnd);
+        if (ex.questions[qi]) ex.questions[qi].audioEndSec = inp.value === '' ? undefined : Number(inp.value);
+      });
+
       const q = ex.questions[state.editingQIdx];
       if (!q) return;
       const sec = document.getElementById('qSec'); if (sec) q.section = sec.value;
@@ -3442,6 +4193,24 @@
       bind('stuRoomInput', 'keydown', (e) => { if (e.key === 'Enter') { const b = document.querySelector('[data-action="find-room"]'); if (b) b.click(); } });
       bind('teacherPwdInput', 'keydown', (e) => { if (e.key === 'Enter') { const b = document.querySelector('[data-action="submit-teacher-login"]'); if (b) b.click(); } });
       bind('crDur', 'input', (e) => { state.createDuration = Number(e.target.value) || 100; });
+      bind('crListenMin', 'input', (e) => { state.createListeningMin = Math.max(0, Number(e.target.value) || 0); state.createDuration = state.createListeningMin + state.createReadingMin; });
+      bind('crReadMin', 'input', (e) => { state.createReadingMin = Math.max(0, Number(e.target.value) || 0); state.createDuration = state.createListeningMin + state.createReadingMin; });
+      bind('crListenGap', 'input', (e) => { state.createListeningGap = Math.max(3, Math.min(60, Number(e.target.value) || 10)); });
+      bind('ebListenKeyStr', 'input', (e) => { state.builderListenKeyString = e.target.value; });
+      bind('ebAudioLink', 'change', (e) => {
+        if (!state.editingExam) return;
+        syncEditingQuestionFromDom();
+        state.editingExam.listeningAudioLink = e.target.value.trim();
+        render();
+      });
+      bind('impAudioMain', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file || !state.editingExam) return;
+        syncEditingQuestionFromDom();
+        state.editingExam.listeningAudioUrl = await saveMediaFile(file);
+        state.editingExam.listeningAudioName = file.name;
+        state.builderFeedback = `✓ Đã tải File Nghe liền mạch "${file.name}" lên đề thi!`;
+        render();
+      });
       bind('stuFindName', 'input', (e) => { state.studentSearchText = e.target.value; render(); });
       bind('stuHistCode', 'input', (e) => { state.studentHistoryCode = e.target.value; });
       bind('qSec', 'change', () => { syncEditingQuestionFromDom(); render(); });
@@ -3575,7 +4344,7 @@
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-mark-end-sec],[data-edit-q-detail],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-lview],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
@@ -3626,6 +4395,7 @@
       if (d.action === 'enter-student') { state.mode = 'student'; ensureCloudConnected(); render(); return; }
       if (d.action === 'go-home') {
         stopStudentPingLoop();
+        stopContinuousListening();
         state.mode = 'landing';
         state.studentAttemptId = null;
         state.studentRoomCode = null;
@@ -3643,10 +4413,13 @@
       // Exam Bank & Builder
       if (d.action === 'new-exam') {
         state.teacherTab = 'exams';
+        state.builderMode = 'listening';
         state.editingExam = {
           id: genId('exam'), code: 'TCE-T1-' + Math.floor(100 + Math.random() * 900),
-          title: '', description: '', durationMinutes: 100, sourceType: 'manual',
-          questions: [{ number: 1, section: 'listening', prompt: 'Câu 1 (Nghe)', listeningScript: '', options: ['', '', '', ''], correctOption: 0, points: 3, explanation: '' }],
+          title: '', description: '', durationMinutes: 100,
+          listeningMinutes: 40, readingMinutes: 60, listeningGapSec: 10, listeningAutoPlay: true,
+          sourceType: 'manual',
+          questions: [{ number: 1, section: 'listening', prompt: 'Câu 1 (Nghe theo file 40 phút)', listeningScript: '', options: ['', '', '', ''], correctOption: 0, points: 3, explanation: '' }],
           createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         };
         state.editingQIdx = 0; state.builderFeedback = '';
@@ -3654,7 +4427,16 @@
       }
       if (d.editExam) {
         const found = data.exams.find((x) => x.id === d.editExam);
-        if (found) { state.editingExam = JSON.parse(JSON.stringify(found)); state.editingQIdx = 0; state.builderFeedback = ''; render(); }
+        if (found) {
+          state.editingExam = JSON.parse(JSON.stringify(found));
+          if (state.editingExam.listeningMinutes === undefined) state.editingExam.listeningMinutes = 40;
+          if (state.editingExam.readingMinutes === undefined) state.editingExam.readingMinutes = 60;
+          if (state.editingExam.listeningGapSec === undefined) state.editingExam.listeningGapSec = 10;
+          if (state.editingExam.listeningAutoPlay === undefined) state.editingExam.listeningAutoPlay = true;
+          state.builderMode = 'listening';
+          state.editingQIdx = 0; state.builderFeedback = '';
+          render();
+        }
         return;
       }
       if (d.deleteExam) {
@@ -3665,13 +4447,82 @@
       if (d.startExam) {
         const ex = data.exams.find((x) => x.id === d.startExam);
         state.createExamId = d.startExam;
-        if (ex) state.createDuration = ex.durationMinutes;
+        if (ex) {
+          state.createListeningMin = Number(ex.listeningMinutes ?? 40);
+          state.createReadingMin = Number(ex.readingMinutes ?? 60);
+          state.createListeningGap = Number(ex.listeningGapSec ?? 10);
+          state.createDuration = state.createListeningMin + state.createReadingMin;
+        }
         state.activeRoomCode = null;
         state.teacherTab = 'room';
         render(); return;
       }
-      if (d.action === 'close-exam-modal') { stopKoreanAudio(); state.editingExam = null; state.builderMode = 'detail'; render(); return; }
-      if (d.ebMode) { syncEditingQuestionFromDom(); state.builderMode = d.ebMode; render(); return; }
+      if (d.action === 'close-exam-modal') { stopKoreanAudio(); state.editingExam = null; state.builderMode = 'listening'; render(); return; }
+      if (d.ebMode) {
+        syncEditingQuestionFromDom();
+        state.builderMode = d.ebMode;
+        if (d.ebMode === 'detail' && state.editingExam) {
+          const rIdx = state.editingExam.questions.findIndex((x) => x.section === 'reading');
+          if (rIdx >= 0 && state.editingSectionFilter === 'all') {
+            state.editingQIdx = rIdx;
+          }
+        }
+        render(); return;
+      }
+      if (d.editQDetail !== undefined) {
+        syncEditingQuestionFromDom();
+        state.editingQIdx = Number(d.editQDetail);
+        state.editingSectionFilter = 'all';
+        state.builderMode = 'detail';
+        render(); return;
+      }
+      if (d.markEndSec !== undefined) {
+        syncEditingQuestionFromDom();
+        const previewEl = document.getElementById('ebListenPreview');
+        const qi = Number(d.markEndSec);
+        const qItem = state.editingExam && state.editingExam.questions[qi];
+        if (previewEl && qItem) {
+          const sec = Math.max(1, Math.floor(previewEl.currentTime || 0));
+          qItem.audioEndSec = sec;
+          state.builderFeedback = `✓ Đã đánh dấu mốc kết thúc Câu ${qItem.number} tại giây ${sec} (${fmtSec(sec)}) → tự dừng ${state.editingExam.listeningGapSec ?? 10}s chọn đáp án!`;
+          render();
+        }
+        return;
+      }
+      if (d.action === 'remove-exam-audio') {
+        if (state.editingExam) {
+          syncEditingQuestionFromDom();
+          state.editingExam.listeningAudioUrl = undefined;
+          state.editingExam.listeningAudioName = undefined;
+          state.editingExam.listeningAudioLink = '';
+          state.builderFeedback = 'Đã gỡ file nghe khỏi đề thi.';
+          render();
+        }
+        return;
+      }
+      if (d.action === 'gen-listen-30') {
+        syncEditingQuestionFromDom();
+        const existingRead = (state.editingExam.questions || []).filter((x) => x.section === 'reading');
+        state.editingExam.questions = [...buildListening30Questions(), ...existingRead];
+        state.editingExam.listeningMinutes = 40;
+        if (state.editingExam.readingMinutes === undefined) state.editingExam.readingMinutes = 60;
+        state.editingExam.durationMinutes = state.editingExam.listeningMinutes + state.editingExam.readingMinutes;
+        state.builderFeedback = '✓ Đã tạo nhanh bộ 30 câu Nghe chuẩn TOPIK I (100đ) để nhập đáp án theo file nghe 40 phút!';
+        render(); return;
+      }
+      if (d.action === 'apply-listen-key-str') {
+        syncEditingQuestionFromDom();
+        const tokens = (state.builderListenKeyString || '').toUpperCase().match(/[1-4A-D①②③④]/g) || [];
+        if (!tokens.length) {
+          state.builderFeedback = 'Vui lòng nhập chuỗi đáp án Nghe (VD: 21341243 hoặc B A C D).';
+          render(); return;
+        }
+        const lList = (state.editingExam.questions || []).filter((x) => x.section === 'listening');
+        const count = Math.min(lList.length, tokens.length);
+        for (let i = 0; i < count; i++) lList[i].correctOption = parseCorrectOpt(tokens[i]);
+        state.builderFeedback = `✓ Đã điền nhanh đáp án đúng cho ${count} câu Phần Nghe!`;
+        render(); return;
+      }
       if (d.ebSecFilter) { syncEditingQuestionFromDom(); state.editingSectionFilter = d.ebSecFilter; render(); return; }
       if (d.insertSpk) {
         const ta = document.getElementById('qPassage');
@@ -3872,6 +4723,7 @@
         render(); return;
       }
       if (d.gridAns) {
+        syncEditingQuestionFromDom();
         const [qIdxStr, optStr] = d.gridAns.split(':');
         const q = state.editingExam && state.editingExam.questions[Number(qIdxStr)];
         if (q) q.correctOption = Number(optStr);
@@ -3881,9 +4733,13 @@
       if (d.action === 'gen-70') {
         syncEditingQuestionFromDom();
         state.editingExam.questions = buildFull70Questions();
+        state.editingExam.listeningMinutes = 40;
+        state.editingExam.readingMinutes = 60;
+        state.editingExam.listeningGapSec = state.editingExam.listeningGapSec ?? 10;
+        state.editingExam.listeningAutoPlay = true;
         state.editingExam.durationMinutes = 100;
         state.editingQIdx = 0;
-        state.builderFeedback = '✓ Đã tạo bộ khung chuẩn 70 câu TOPIK I (Nghe 100đ + Đọc 100đ)!';
+        state.builderFeedback = '✓ Đã tạo bộ khung chuẩn 70 câu TOPIK I (Nghe 40p/100đ + Đọc 60p/100đ)!';
         render(); return;
       }
       if (d.selectQ !== undefined) { syncEditingQuestionFromDom(); state.editingQIdx = Number(d.selectQ); render(); return; }
@@ -3916,7 +4772,12 @@
 
       // Live Room Control
       if (d.durPreset) {
-        state.createDuration = Number(d.durPreset) || 100;
+        const m = Number(d.durPreset) || 100;
+        state.createDuration = m;
+        if (m === 100) { state.createListeningMin = 40; state.createReadingMin = 60; }
+        else if (m === 40) { state.createListeningMin = 40; state.createReadingMin = 0; }
+        else if (m === 60) { state.createListeningMin = 0; state.createReadingMin = 60; }
+        else if (m === 20) { state.createListeningMin = 8; state.createReadingMin = 12; }
         const exSel = document.getElementById('crExam'); if (exSel) state.createExamId = exSel.value;
         const clSel = document.getElementById('crClass'); if (clSel) state.createClassId = clSel.value;
         render(); return;
@@ -3957,17 +4818,27 @@
       if (d.action === 'create-room') {
         const exId = document.getElementById('crExam').value;
         const clsId = document.getElementById('crClass').value;
-        const dur = Math.max(5, Number(document.getElementById('crDur').value) || 100);
+        const lMin = Math.max(0, Number((document.getElementById('crListenMin') || {}).value ?? state.createListeningMin));
+        const rMin = Math.max(0, Number((document.getElementById('crReadMin') || {}).value ?? state.createReadingMin));
+        const gapSec = Math.max(3, Math.min(60, Number((document.getElementById('crListenGap') || {}).value ?? state.createListeningGap) || 10));
         const allowAudio = document.getElementById('crAudio').checked;
         const ex = data.exams.find((x) => x.id === exId);
         const cls = data.classes.find((c) => c.id === clsId);
         if (!ex) return;
+        const hasL = (ex.questions || []).some((q) => q.section === 'listening');
+        const initialPhase = (lMin > 0 && hasL) ? 'listening' : 'reading';
+        const firstPhaseSec = Math.max(60, (initialPhase === 'listening' ? lMin : (rMin || 60)) * 60);
         const code = String(Math.floor(100000 + Math.random() * 900000));
         const room = {
           roomCode: code, examId: ex.id, examTitle: ex.title,
           classId: cls ? cls.id : 'all', className: cls ? cls.name : 'Tất cả học sinh',
-          status: 'waiting', durationMinutes: dur, remainingSeconds: dur * 60,
-          timerStartedAt: null, allowStudentReview: false, allowStudentAudio: allowAudio,
+          status: 'waiting',
+          listeningMinutes: lMin, readingMinutes: rMin, listeningGapSec: gapSec,
+          durationMinutes: Math.max(5, lMin + rMin),
+          examPhase: initialPhase,
+          remainingSeconds: firstPhaseSec,
+          timerStartedAt: null, listeningStartedAt: null, listeningCue: null,
+          allowStudentReview: false, allowStudentAudio: allowAudio,
           activeReviewQuestion: null, teacherNotes: {}, createdAt: new Date().toISOString(),
         };
         const rooms = data.rooms;
@@ -3979,6 +4850,7 @@
         render(); return;
       }
       if (d.selectRoom !== undefined) {
+        if (!d.selectRoom && contListen.active && contListen.role === 'teacher') stopContinuousListening();
         state.activeRoomCode = d.selectRoom || null;
         state.showQrZoomModal = false;
         if (state.activeRoomCode) {
@@ -3989,17 +4861,68 @@
       }
       if (d.openReview) { state.reviewRoomCode = d.openReview; state.teacherTab = 'review'; render(); return; }
       if (d.copyUrl) { navigator.clipboard && navigator.clipboard.writeText(d.copyUrl); btn.textContent = '✓ Đã copy!'; return; }
+      if (d.action === 'teacher-play-cont-listen') {
+        const room = data.rooms.find((r) => r.roomCode === state.activeRoomCode);
+        const exam = room && data.exams.find((x) => x.id === room.examId);
+        if (room && exam) startContinuousListening(room, exam, 'teacher', true);
+        return;
+      }
+      if (d.action === 'teacher-toggle-cont-listen') {
+        if (contListen.paused) resumeContinuousListening();
+        else pauseContinuousListening();
+        render(); return;
+      }
+      if (d.action === 'teacher-trigger-gap') {
+        const room = data.rooms.find((r) => r.roomCode === state.activeRoomCode);
+        const exam = room && data.exams.find((x) => x.id === room.examId);
+        if (room && exam) triggerManualGapOnMp3(room, exam);
+        return;
+      }
       if (d.roomCmd) {
         const rooms = data.rooms;
         const room = rooms.find((r) => r.roomCode === state.activeRoomCode);
         if (!room) return;
         const exam = data.exams.find((x) => x.id === room.examId);
-        if (d.roomCmd === 'start' || d.roomCmd === 'resume') { room.status = 'running'; room.timerStartedAt = new Date().toISOString(); }
-        else if (d.roomCmd === 'pause') { room.remainingSeconds = getRemainingSeconds(room); room.status = 'paused'; room.timerStartedAt = null; }
-        else if (d.roomCmd === 'add5') { room.remainingSeconds = (room.remainingSeconds || 0) + 300; }
-        else if (d.roomCmd === 'toggle-review') { room.allowStudentReview = !room.allowStudentReview; }
-        else if (d.roomCmd === 'force-all' && exam) {
+        const curPhase = getRoomPhase(room, exam);
+        if (d.roomCmd === 'start') {
+          room.status = 'running';
+          room.timerStartedAt = new Date().toISOString();
+          if (curPhase === 'listening') room.listeningStartedAt = new Date().toISOString();
+          writeStore(LS.rooms, rooms);
+          publishRoomStateToCloud(room.roomCode);
+          // CHỦ ĐỘNG BẬT FILE NGHE LIỀN MẠCH 40 PHÚT NGAY KHI BẮT ĐẦU THI!
+          if (curPhase === 'listening' && exam && exam.listeningAutoPlay !== false) {
+            startContinuousListening(room, exam, 'teacher', true);
+          }
+          render(); return;
+        }
+        if (d.roomCmd === 'resume') {
+          room.status = 'running';
+          room.timerStartedAt = new Date().toISOString();
+          writeStore(LS.rooms, rooms);
+          publishRoomStateToCloud(room.roomCode);
+          if (curPhase === 'listening' && exam) {
+            if (contListen.active && contListen.roomCode === room.roomCode) resumeContinuousListening();
+            else if (exam.listeningAutoPlay !== false) startContinuousListening(room, exam, 'teacher', true);
+          }
+          render(); return;
+        }
+        if (d.roomCmd === 'pause') {
+          room.remainingSeconds = getRemainingSeconds(room);
+          room.status = 'paused';
+          room.timerStartedAt = null;
+          pauseContinuousListening();
+        } else if (d.roomCmd === 'next-reading') {
+          if (!confirm(`Kết thúc Phần Nghe và mở Phần 2: Thi Đọc (${room.readingMinutes || 60} phút) cho toàn bộ học sinh ngay bây giờ?`)) return;
+          advanceRoomToReadingPhase(room.roomCode, false);
+          return;
+        } else if (d.roomCmd === 'add5') {
+          room.remainingSeconds = (room.remainingSeconds || 0) + 300;
+        } else if (d.roomCmd === 'toggle-review') {
+          room.allowStudentReview = !room.allowStudentReview;
+        } else if (d.roomCmd === 'force-all' && exam) {
           if (!confirm('Thu bài đồng loạt toàn bộ học sinh?')) return;
+          stopContinuousListening();
           const pList = data.participantsMap[room.roomCode] || [];
           pList.forEach((p) => { if (p.status !== 'submitted' && p.status !== 'force_submitted') submitStudentAttempt(room, exam, p, true); });
           room.status = 'ended'; room.timerStartedAt = null;
@@ -4291,6 +5214,7 @@
       }
       if (d.action === 'leave-room') {
         stopStudentPingLoop();
+        stopContinuousListening();
         state.studentAttemptId = null;
         state.studentRoomCode = null;
         state.studentRoomInput = '';
@@ -4304,6 +5228,16 @@
           try { window.history.replaceState({}, '', window.location.pathname); } catch {}
         }
         render(); return;
+      }
+      if (d.stuLview) {
+        state.studentListenView = d.stuLview;
+        render(); return;
+      }
+      if (d.action === 'student-unlock-audio') {
+        const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
+        const exam = room && data.exams.find((e) => e.id === room.examId);
+        if (room && exam) startContinuousListening(room, exam, 'student', true);
+        return;
       }
       if (d.pickOpt !== undefined) {
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
@@ -4320,22 +5254,29 @@
         render(); return;
       }
       if (d.stuNav) {
-        stopKoreanAudio();
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
         const exam = room && data.exams.find((e) => e.id === room.examId);
         if (!exam) return;
-        state.studentQIdx = Math.max(0, Math.min(exam.questions.length - 1, state.studentQIdx + Number(d.stuNav)));
+        const curPhase = getRoomPhase(room, exam);
+        const secList = exam.questions.filter((x) => x.section === curPhase);
+        const activeList = secList.length ? secList : exam.questions;
+        const curQ = exam.questions[state.studentQIdx];
+        const curPos = Math.max(0, activeList.findIndex((x) => curQ && x.number === curQ.number));
+        const nextPos = Math.max(0, Math.min(activeList.length - 1, curPos + Number(d.stuNav)));
+        const nextQ = activeList[nextPos];
+        const nextRealIdx = exam.questions.findIndex((x) => x.number === nextQ.number);
+        if (nextRealIdx >= 0) state.studentQIdx = nextRealIdx;
         saveStudentSession();
         const pMap = data.participantsMap;
         const me = (pMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
-        if (me) {
-          me.currentQuestion = exam.questions[state.studentQIdx].number;
+        if (me && nextQ) {
+          me.currentQuestion = nextQ.number;
           writeStore(LS.participants, pMap);
           publishStudentStateToCloud(room.roomCode, me);
         }
         render(); return;
       }
-      if (d.stuJump !== undefined) { stopKoreanAudio(); state.studentQIdx = Number(d.stuJump); state.studentShowGrid = false; saveStudentSession(); render(); return; }
+      if (d.stuJump !== undefined) { state.studentQIdx = Number(d.stuJump); state.studentShowGrid = false; saveStudentSession(); render(); return; }
       if (d.action === 'toggle-grid') { state.studentShowGrid = !state.studentShowGrid; render(); return; }
       if (d.action === 'student-submit') {
         const room = data.rooms.find((r) => r.roomCode === state.studentRoomCode);
@@ -4343,7 +5284,7 @@
         const me = room && (data.participantsMap[room.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
         if (!room || !exam || !me) return;
         if (!confirm('Xác nhận nộp bài thi TOPIK I ngay bây giờ?')) return;
-        stopKoreanAudio();
+        stopContinuousListening();
         submitStudentAttempt(room, exam, me, false);
         render(); return;
       }
@@ -4403,28 +5344,50 @@
       if (tEl && state.activeRoomCode) {
         const r = data.rooms.find((x) => x.roomCode === state.activeRoomCode);
         if (r) {
+          const ex = data.exams.find((e) => e.id === r.examId);
           const rem = getRemainingSeconds(r);
           tEl.textContent = fmtSec(rem);
           const pEl = document.getElementById('liveRoomPhase');
-          const phase = getTopikPhaseInfo(r, rem);
+          const phase = getTopikPhaseInfo(r, rem, ex);
           if (pEl && phase) pEl.textContent = phase.label;
+          // Hết 40 phút Phần Nghe -> tự động chuyển toàn lớp sang Phần 2: Thi Đọc (60 phút)!
+          if (r.status === 'running' && rem <= 0 && getRoomPhase(r, ex) === 'listening' && Number(r.readingMinutes ?? 60) > 0 && ex && ex.questions.some((q) => q.section === 'reading')) {
+            advanceRoomToReadingPhase(r.roomCode, true);
+          }
         }
       }
       const sEl = document.getElementById('studentExamTimer');
       if (sEl && state.studentRoomCode && state.studentAttemptId) {
         const r = data.rooms.find((x) => x.roomCode === state.studentRoomCode);
         if (r && r.status === 'running') {
+          const ex = data.exams.find((e) => e.id === r.examId);
           const rem = getRemainingSeconds(r);
           sEl.textContent = fmtSec(rem);
           const spEl = document.getElementById('studentExamPhase');
-          const phase = getTopikPhaseInfo(r, rem);
+          const phase = getTopikPhaseInfo(r, rem, ex);
           if (spEl && phase) spEl.textContent = phase.label;
-          if (rem <= 0) {
-            const ex = data.exams.find((e) => e.id === r.examId);
-            const me = (data.participantsMap[r.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
-            if (ex && me && me.status !== 'submitted' && me.status !== 'force_submitted') {
-              submitStudentAttempt(r, ex, me, false);
-              render();
+          if (rem <= 0 && ex) {
+            const curPhase = getRoomPhase(r, ex);
+            const hasRead = Number(r.readingMinutes ?? 60) > 0 && ex.questions.some((q) => q.section === 'reading');
+            if (curPhase === 'listening' && hasRead) {
+              // Hết 40p Phần Nghe trên ĐT -> tự mở Phần Đọc 60p ngay lập tức
+              stopContinuousListening();
+              const rooms = readStore(LS.rooms, []);
+              const locR = rooms.find((x) => x.roomCode === r.roomCode);
+              if (locR) {
+                locR.examPhase = 'reading';
+                locR.remainingSeconds = Number(locR.readingMinutes ?? 60) * 60;
+                locR.timerStartedAt = new Date().toISOString();
+                localStorage.setItem(LS.rooms, JSON.stringify(rooms));
+                render();
+              }
+            } else {
+              const me = (data.participantsMap[r.roomCode] || []).find((p) => p.attemptId === state.studentAttemptId);
+              if (me && me.status !== 'submitted' && me.status !== 'force_submitted') {
+                stopContinuousListening();
+                submitStudentAttempt(r, ex, me, false);
+                render();
+              }
             }
           }
         }
