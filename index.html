@@ -2321,31 +2321,31 @@
 
       return `
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-2 sm:p-3 backdrop-blur-sm">
-          <div class="flex h-[95vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+          <div class="flex h-[95vh] w-full max-w-6xl flex-col overflow-y-auto lg:overflow-hidden rounded-2xl bg-white shadow-2xl">
             <!-- Header -->
-            <div class="tce-gradient flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 text-white">
+            <div class="tce-gradient shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-white">
               <div>
-                <h2 class="text-base font-extrabold">🛠 Trình xây dựng đề thi TOPIK I — Nghe 40p liền mạch &amp; Đọc 60p</h2>
-                <p class="text-xs text-blue-100">Tải file nghe liền mạch 40 phút + bộ đáp án Nghe (10s/câu) · Phần Đọc 60 phút soạn chi tiết / dán nhanh / Excel-Word-PDF</p>
+                <h2 class="text-sm sm:text-base font-extrabold">🛠 Trình xây dựng đề thi TOPIK I — Nghe 40p liền mạch &amp; Đọc 60p</h2>
+                <p class="hidden sm:block text-xs text-blue-100">Tải file nghe liền mạch 40 phút + bộ đáp án Nghe (10s/câu) · Phần Đọc 60 phút soạn chi tiết / dán nhanh / Excel-Word-PDF</p>
               </div>
               <div class="flex items-center gap-2">
-                <button data-action="auto-balance-pts" class="rounded-xl bg-white/15 px-3 py-2 text-xs font-bold text-amber-200 hover:bg-white/25" title="Tự chia điểm chuẩn 100đ Nghe + 100đ Đọc">⚖ Chuẩn 100/100đ</button>
-                <button data-action="save-exam" class="rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-slate-950 shadow hover:bg-amber-300">💾 Lưu đề thi</button>
-                <button data-action="close-exam-modal" class="rounded-xl bg-white/15 px-3 py-2 text-xs font-bold">✕</button>
+                <button data-action="auto-balance-pts" class="rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-white/25" title="Tự chia điểm chuẩn 100đ Nghe + 100đ Đọc">⚖ Chuẩn 100/100đ</button>
+                <button data-action="save-exam" class="rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-extrabold text-slate-950 shadow hover:bg-amber-300">💾 Lưu đề thi</button>
+                <button data-action="close-exam-modal" class="rounded-xl bg-white/15 px-3 py-1.5 text-xs font-bold">✕</button>
               </div>
             </div>
 
             <!-- Metadata + 4 Mode Switcher -->
-            <div class="border-b border-slate-200 bg-slate-50 px-5 py-3 space-y-2.5">
-              <div class="grid grid-cols-1 gap-2 md:grid-cols-12">
-                <input id="ebTitle" value="${esc(ex.title)}" placeholder="Tên đề thi TOPIK I * (VD: Đề thi thử TOPIK I — Kỳ 97)" class="md:col-span-4 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
-                <input id="ebCode" value="${esc(ex.code)}" placeholder="Mã đề" class="md:col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm" />
-                <div class="md:col-span-3 flex items-center justify-between gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px]">
-                  <label class="flex items-center gap-1 font-bold text-blue-700">🎧 Nghe:<input id="ebListenMin" type="number" min="0" max="120" value="${lMin}" class="w-10 rounded border px-1 text-center font-extrabold" />p</label>
+            <div class="shrink-0 border-b border-slate-200 bg-slate-50 px-4 py-2.5 space-y-2">
+              <div class="grid grid-cols-2 gap-2 md:grid-cols-12">
+                <input id="ebTitle" value="${esc(ex.title)}" placeholder="Tên đề thi TOPIK I * (VD: Đề thi thử TOPIK I — Kỳ 97)" class="col-span-2 md:col-span-4 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold focus:border-blue-500 focus:outline-none" />
+                <input id="ebCode" value="${esc(ex.code)}" placeholder="Mã đề" class="col-span-1 md:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs sm:text-sm" />
+                <div class="col-span-1 md:col-span-3 flex items-center justify-between gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px]">
+                  <label class="flex items-center gap-0.5 font-bold text-blue-700">🎧<input id="ebListenMin" type="number" min="0" max="120" value="${lMin}" class="w-9 rounded border px-0.5 text-center font-extrabold" />p</label>
                   <span class="text-slate-300">+</span>
-                  <label class="flex items-center gap-1 font-bold text-purple-700">📖 Đọc:<input id="ebReadMin" type="number" min="0" max="120" value="${rMin}" class="w-10 rounded border px-1 text-center font-extrabold" />p</label>
+                  <label class="flex items-center gap-0.5 font-bold text-purple-700">📖<input id="ebReadMin" type="number" min="0" max="120" value="${rMin}" class="w-9 rounded border px-0.5 text-center font-extrabold" />p</label>
                 </div>
-                <div class="md:col-span-3 flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-bold">
+                <div class="col-span-2 md:col-span-3 flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-bold">
                   <span class="${lPts === 100 ? 'text-emerald-700' : 'text-blue-700'}">🎧 ${lQs.length}c (${lPts}đ)</span>
                   <span class="text-slate-300">|</span>
                   <span class="${rPts === 100 ? 'text-emerald-700' : 'text-purple-700'}">📖 ${rQs.length}c (${rPts}đ)</span>
@@ -2367,7 +2367,7 @@
 
             <!-- MODE 0: DEDICATED 40-MIN CONTINUOUS LISTENING BUILDER -->
             ${state.builderMode === 'listening' ? `
-              <div class="flex-1 space-y-4 overflow-y-auto p-5">
+              <div class="min-h-[420px] flex-1 space-y-4 lg:overflow-y-auto p-4 sm:p-5">
                 <!-- Bước 1: Tải file nghe liền mạch 40 phút -->
                 <div class="rounded-2xl border-2 border-blue-200 bg-blue-50/60 p-4 space-y-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2478,9 +2478,9 @@
               </div>
             ` : state.builderMode === 'detail' ? `
               <!-- MODE 1: DETAILED QUESTION EDITOR (PHẦN ĐỌC 60P & CHI TIẾT TỪNG CÂU — GIỮ NGUYÊN CÁCH SOẠN NHANH) -->
-              <div class="flex min-h-0 flex-1 overflow-hidden">
+              <div class="flex min-h-[460px] flex-1 flex-col lg:min-h-0 lg:flex-row lg:overflow-hidden">
                 <!-- Left Question Navigator -->
-                <div class="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-slate-50">
+                <div class="flex max-h-52 w-full shrink-0 flex-col border-b border-slate-200 bg-slate-50 lg:max-h-none lg:w-64 lg:border-b-0 lg:border-r">
                   <div class="space-y-2 border-b border-slate-200 p-2.5">
                     <div class="grid grid-cols-3 gap-1">
                       ${[['all',`Tất cả (${qs.length})`],['listening',`Nghe (${lQs.length})`],['reading',`Đọc (${rQs.length})`]].map(([id, lb]) => `
@@ -2504,8 +2504,8 @@
 
                 <!-- Right Question Form -->
                 ${q ? `
-                  <div class="flex flex-1 flex-col overflow-hidden">
-                    <div class="flex-1 space-y-3.5 overflow-y-auto p-5">
+                  <div class="flex flex-1 flex-col lg:overflow-hidden">
+                    <div class="flex-1 space-y-3.5 lg:overflow-y-auto p-4 sm:p-5">
                       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                         <div class="flex flex-wrap items-center gap-2">
                           <span class="rounded-lg bg-tce-deep px-3 py-1 text-xs font-extrabold text-white">Câu ${q.number}</span>
