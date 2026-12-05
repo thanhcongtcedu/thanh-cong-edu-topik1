@@ -100,6 +100,13 @@
       return {
         ...exam,
         listeningAudioUrl: exam.listeningAudioUrl && !exam.listeningAudioUrl.startsWith('idb://') && exam.listeningAudioUrl.length < 4000 ? exam.listeningAudioUrl : undefined,
+        listeningPlaylist: Array.isArray(exam.listeningPlaylist)
+          ? exam.listeningPlaylist.map((it) => ({
+              id: it.id,
+              name: it.name,
+              url: it.url && !it.url.startsWith('idb://') && it.url.length < 4000 ? it.url : undefined,
+            }))
+          : undefined,
         attachedPdfUrl: exam.attachedPdfUrl && !exam.attachedPdfUrl.startsWith('idb://') && exam.attachedPdfUrl.length < 4000 ? exam.attachedPdfUrl : undefined,
         questions: (exam.questions || []).map((q) => ({
           ...q,
@@ -1187,6 +1194,26 @@
       }
     }
 
+    function getExamListeningPlaylist(exam) {
+      if (!exam) return [];
+      if (Array.isArray(exam.listeningPlaylist) && exam.listeningPlaylist.length > 0) {
+        return exam.listeningPlaylist;
+      }
+      if (exam.listeningAudioUrl) {
+        return [{ id: 'single', name: exam.listeningAudioName || 'File nghe 40 phút', url: exam.listeningAudioUrl }];
+      }
+      return [];
+    }
+
+    function skipToNextPlaylistTrack() {
+      if (!contListen.active || contListen.mode !== 'playlist') return;
+      clearGapTimer();
+      if (contListen.audio) {
+        try { contListen.audio.pause(); } catch {}
+        if (typeof contListen.audio.onended === 'function') contListen.audio.onended();
+      }
+    }
+
     async function startContinuousListening(room, exam, role, forceUserGesture) {
       if (!room || !exam) return;
       if (room.status !== 'running' || getRoomPhase(room, exam) !== 'listening') return;
@@ -1207,9 +1234,93 @@
       const gapSec = Math.max(3, Number(room.listeningGapSec ?? exam.listeningGapSec ?? 10));
       contListen.gapTotal = gapSec;
       const lQs = (exam.questions || []).filter((q) => q.section === 'listening').sort((a, b) => a.number - b.number);
-      const audioSourceRef = (exam.listeningAudioLink && exam.listeningAudioLink.trim()) || exam.listeningAudioUrl || '';
+      const playlist = getExamListeningPlaylist(exam);
 
-      // CHẾ ĐỘ 1: CÓ FILE NGHE LIỀN MẠCH 40 PHÚT (.MP3 / .WAV / LINK TRỰC TUYẾN)
+      // CHẾ ĐỘ 0 (MỚI): TẢI NHIỀU FILE NGHE CÙNG LÚC -> PHÁT LIỀN MẠCH FILE 1 -> FILE N + TỰ ĐỘNG DỪNG 10 GIÂY CHỌN ĐÁP ÁN SAU MỖI FILE!
+      if (playlist.length > 1) {
+        const resolvedTracks = [];
+        for (const tr of playlist) {
+          if (tr && tr.url) {
+            const src = await resolveMedia(tr.url);
+            if (src) resolvedTracks.push({ ...tr, src });
+          }
+        }
+        if (token !== contListen.token) return;
+        if (resolvedTracks.length > 0) {
+          contListen.mode = 'playlist';
+          const waitWhilePaused = async () => {
+            while (contListen.paused && token === contListen.token && contListen.active) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          };
+
+          for (let i = 0; i < resolvedTracks.length; i++) {
+            if (token !== contListen.token || !contListen.active) return;
+            await waitWhilePaused();
+            if (token !== contListen.token || !contListen.active) return;
+
+            const tr = resolvedTracks[i];
+            const mappedQ = lQs[i];
+            contListen.currentQNum = mappedQ ? mappedQ.number : (i + 1);
+            contListen.statusText = `🔊 Đang phát File ${i + 1}/${resolvedTracks.length}: ${tr.name}`;
+
+            if (role === 'student' && state.studentAutoFollowListen && state.studentListenView === 'single' && mappedQ) {
+              const idxInExam = exam.questions.findIndex((x) => x.number === mappedQ.number);
+              if (idxInExam >= 0 && state.studentQIdx !== idxInExam) {
+                state.studentQIdx = idxInExam;
+                render();
+              }
+            }
+            updateContinuousListeningDom();
+            if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+
+            const playedOk = await new Promise((resolve) => {
+              const audio = new Audio(tr.src);
+              audio.preload = 'auto';
+              contListen.audio = audio;
+              let settled = false;
+              const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+              audio.ontimeupdate = () => {
+                if (token !== contListen.token) return;
+                updateContinuousListeningDom();
+                if (role === 'teacher' && Date.now() - contListen.lastCueSyncAt > 4000) {
+                  contListen.lastCueSyncAt = Date.now();
+                  syncListeningCueToRoom(room.roomCode);
+                }
+              };
+              audio.onended = () => done(true);
+              audio.onerror = () => done(true);
+              audio.play().then(() => {
+                contListen.needsUserGesture = false;
+                updateContinuousListeningDom();
+              }).catch(() => {
+                contListen.needsUserGesture = true;
+                contListen.statusText = `🔊 Bấm nút "Bật tiếng File Nghe" để nghe bộ ${resolvedTracks.length} file liền mạch`;
+                render();
+                done(false);
+              });
+            });
+
+            if (!playedOk || token !== contListen.token || !contListen.active) return;
+            await waitWhilePaused();
+            if (token !== contListen.token || !contListen.active) return;
+
+            // Hết mỗi file nghe -> tự động đếm ngược ĐÚNG 10 GIÂY chọn đáp án rồi chuyển ngay sang file kế tiếp!
+            await runAnswerGapCountdown(gapSec, contListen.currentQNum, room.roomCode, token);
+          }
+
+          if (token === contListen.token) {
+            contListen.statusText = `✓ Đã phát xong toàn bộ ${resolvedTracks.length} file nghe!`;
+            updateContinuousListeningDom();
+            if (role === 'teacher') syncListeningCueToRoom(room.roomCode);
+          }
+          return;
+        }
+      }
+
+      const audioSourceRef = (exam.listeningAudioLink && exam.listeningAudioLink.trim()) || (playlist[0] && playlist[0].url) || exam.listeningAudioUrl || '';
+
+      // CHẾ ĐỘ 1: CÓ 1 FILE NGHE LIỀN MẠCH 40 PHÚT (.MP3 / .WAV / LINK TRỰC TUYẾN)
       if (audioSourceRef) {
         const src = await resolveMedia(audioSourceRef);
         if (token !== contListen.token) return;
@@ -1580,6 +1691,7 @@
       builderPasteText: '',
       builderKeyString: '',
       builderListenKeyString: '',
+      builderPreviewPlIdx: 0,
       builderFeedback: '',
       audioStatusText: '',
 
@@ -2314,6 +2426,9 @@
       const rMin = Number(ex.readingMinutes ?? 60);
       const gapSec = Number(ex.listeningGapSec ?? 10);
       const autoPlay = ex.listeningAutoPlay !== false;
+      const playlist = getExamListeningPlaylist(ex);
+      if (state.builderPreviewPlIdx >= playlist.length) state.builderPreviewPlIdx = 0;
+      const activeTrack = playlist[state.builderPreviewPlIdx] || null;
       const lWithIdx = qs.map((item, idx) => ({ item, idx })).filter(({ item }) => item.section === 'listening');
       const filteredNav = qs
         .map((item, idx) => ({ item, idx }))
@@ -2368,19 +2483,25 @@
             <!-- MODE 0: DEDICATED 40-MIN CONTINUOUS LISTENING BUILDER -->
             ${state.builderMode === 'listening' ? `
               <div class="min-h-[420px] flex-1 space-y-4 lg:overflow-y-auto p-4 sm:p-5">
-                <!-- Bước 1: Tải file nghe liền mạch 40 phút -->
+                <!-- Bước 1: Tải 1 hoặc nhiều file nghe liền mạch 40 phút -->
                 <div class="rounded-2xl border-2 border-blue-200 bg-blue-50/60 p-4 space-y-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h3 class="text-sm font-extrabold text-blue-950">🎵 Bước 1 · Tải File Nghe liền mạch (${lMin} phút) &amp; Cài đặt tự động phát</h3>
-                      <p class="text-xs text-slate-600">Khi bắt đầu thi, file nghe sẽ <strong>chủ động bật liền mạch ${lMin} phút</strong> và dừng <strong>${gapSec} giây</strong> sau mỗi câu (nếu có đánh mốc hoặc đọc tự động) để học sinh chọn đáp án trên điện thoại.</p>
+                      <h3 class="text-sm font-extrabold text-blue-950">🎵 Bước 1 · Tải File Nghe liền mạch (${lMin} phút — hỗ trợ chọn 1 lúc NHIỀU file!)</h3>
+                      <p class="text-xs text-slate-600">Chọn <strong>1 file liền 40 phút</strong> hoặc bôi đen chọn <strong>cùng lúc nhiều file</strong> (VD: 30 file <code>01.mp3 → 30.mp3</code>). Hệ thống tự xếp đúng thứ tự số, chủ động bật khi thi và tự dừng <strong>${gapSec} giây</strong> sau mỗi file để học sinh chọn đáp án!</p>
                     </div>
                     <div class="flex flex-wrap items-center gap-2">
                       <label class="cursor-pointer rounded-xl bg-blue-600 px-4 py-2 text-xs font-extrabold text-white shadow hover:bg-blue-700">
-                        📂 ${ex.listeningAudioName ? 'Đổi File Nghe MP3/WAV' : 'Tải File Nghe 40 phút (.mp3/.wav)'}
-                        <input id="impAudioMain" type="file" accept="audio/*" class="hidden" />
+                        📂 ${playlist.length ? 'Chọn bộ File mới (nhiều file)' : 'Tải 1 hoặc nhiều File Nghe (.mp3/.wav)'}
+                        <input id="impAudioMain" type="file" accept="audio/*" multiple class="hidden" />
                       </label>
-                      ${ex.listeningAudioUrl ? `<button type="button" data-action="remove-exam-audio" class="rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50">🗑 Gỡ file</button>` : ''}
+                      ${playlist.length ? `
+                        <label class="cursor-pointer rounded-xl border border-blue-300 bg-white px-3 py-2 text-xs font-extrabold text-blue-700 hover:bg-blue-50">
+                          ➕ Thêm file nữa
+                          <input id="impAudioAppend" type="file" accept="audio/*" multiple class="hidden" />
+                        </label>
+                        <button type="button" data-action="remove-exam-audio" class="rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50">🗑 Xóa hết</button>
+                      ` : ''}
                     </div>
                   </div>
 
@@ -2390,7 +2511,7 @@
                       <input id="ebAudioLink" value="${esc(ex.listeningAudioLink || '')}" placeholder="https://.../de-nghe-topik1-40phut.mp3" class="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-500 focus:outline-none" />
                     </div>
                     <div class="md:col-span-3">
-                      <label class="mb-1 block text-[11px] font-bold text-slate-600">⏱ Thời gian chọn đáp án sau mỗi câu</label>
+                      <label class="mb-1 block text-[11px] font-bold text-slate-600">⏱ Thời gian chọn đáp án sau mỗi câu / file</label>
                       <div class="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5">
                         <input id="ebListenGap" type="number" min="3" max="60" value="${gapSec}" class="w-full text-sm font-extrabold text-blue-800 focus:outline-none" />
                         <span class="text-xs font-bold text-slate-500">giây</span>
@@ -2402,17 +2523,46 @@
                     </label>
                   </div>
 
-                  ${(ex.listeningAudioUrl || ex.listeningAudioLink) ? `
-                    <div class="rounded-xl border border-blue-200 bg-white p-3 space-y-2">
+                  ${(playlist.length > 0 || ex.listeningAudioLink) ? `
+                    <div class="rounded-xl border border-blue-200 bg-white p-3 space-y-2.5">
                       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span class="font-extrabold text-emerald-700">✓ Đã gắn file nghe: ${esc(ex.listeningAudioName || ex.listeningAudioLink)}</span>
-                        <span class="text-[11px] text-slate-500">Bấm ▶ nghe thử và bấm nút <strong>"📍 Lấy giây"</strong> ở bảng câu hỏi bên dưới nếu muốn tự dừng ${gapSec}s sau từng câu!</span>
+                        <span class="font-extrabold text-emerald-700">
+                          ✓ ${playlist.length > 1
+                            ? `Đã tải ${playlist.length} file nghe liền mạch (phát nối tiếp File 1 → File ${playlist.length} · nghỉ ${gapSec}s sau mỗi file)`
+                            : `Đã gắn file nghe: ${esc((activeTrack && activeTrack.name) || ex.listeningAudioName || ex.listeningAudioLink)}`}
+                        </span>
+                        ${playlist.length > 1 ? `
+                          <button type="button" data-action="link-pl-questions" class="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">🔗 Gắn từng file vào Câu 1→${playlist.length} (để phát lại khi chữa bài)</button>
+                        ` : `
+                          <span class="text-[11px] text-slate-500">Bấm ▶ nghe thử và bấm <strong>"📍 Lấy giây"</strong> bên dưới nếu muốn tự dừng ${gapSec}s sau từng câu!</span>
+                        `}
                       </div>
-                      <audio id="ebListenPreview" controls class="w-full h-10"></audio>
+                      <div class="flex flex-wrap items-center gap-2">
+                        ${activeTrack && playlist.length > 1 ? `<span class="rounded-lg bg-blue-100 px-2 py-1 text-[11px] font-extrabold text-blue-800">Đang nghe thử #${state.builderPreviewPlIdx + 1}: ${esc(activeTrack.name)}</span>` : ''}
+                        <audio id="ebListenPreview" controls class="h-9 flex-1 min-w-[220px]"></audio>
+                      </div>
+                      ${playlist.length > 1 ? `
+                        <div class="max-h-44 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-2">
+                          ${playlist.map((tr, ti) => `
+                            <div class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs ${ti === state.builderPreviewPlIdx ? 'bg-blue-100 font-bold text-blue-950' : 'bg-white text-slate-700'}">
+                              <div class="flex min-w-0 items-center gap-2">
+                                <span class="shrink-0 rounded bg-blue-600 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-white">#${ti + 1}</span>
+                                <span class="truncate">${esc(tr.name)}</span>
+                              </div>
+                              <div class="flex shrink-0 items-center gap-1">
+                                <button type="button" data-pl-preview="${ti}" class="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100">▶</button>
+                                <button type="button" data-pl-up="${ti}" ${ti === 0 ? 'disabled' : ''} class="rounded border px-1.5 py-0.5 text-[11px] disabled:opacity-30">↑</button>
+                                <button type="button" data-pl-down="${ti}" ${ti === playlist.length - 1 ? 'disabled' : ''} class="rounded border px-1.5 py-0.5 text-[11px] disabled:opacity-30">↓</button>
+                                <button type="button" data-pl-del="${ti}" class="rounded border border-rose-200 px-1.5 py-0.5 text-[11px] font-bold text-rose-600 hover:bg-rose-50">✕</button>
+                              </div>
+                            </div>
+                          `).join('')}
+                        </div>
+                      ` : ''}
                     </div>
                   ` : `
                     <div class="rounded-xl border border-dashed border-blue-300 bg-white/80 px-3.5 py-2.5 text-xs text-slate-600">
-                      💡 Chưa tải file MP3: giáo viên bấm nút <strong>"📂 Tải File Nghe 40 phút"</strong> ở trên để tải file nghe có sẵn. (Nếu không tải MP3, hệ thống vẫn tự đọc liền mạch 2 giọng Nam–Nữ theo nội dung hội thoại và tự đếm ngược <strong>${gapSec} giây</strong> sau mỗi câu!).
+                      💡 Bấm nút <strong>"📂 Tải 1 hoặc nhiều File Nghe"</strong> ở trên — có thể giữ <code>Ctrl</code> hoặc <code>Ctrl + A</code> để chọn <strong>cùng lúc nhiều file MP3/WAV</strong> (VD: 30 file từng câu), hệ thống tự xếp thứ tự 1 → 30 và phát liền mạch!
                     </div>
                   `}
                 </div>
@@ -2702,10 +2852,10 @@
                   <div class="flex flex-col justify-between rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4">
                     <div>
                       <div class="text-lg">🎵</div>
-                      <h4 class="mt-1 text-sm font-extrabold text-indigo-950">File nghe MP3 (Tùy chọn)</h4>
-                      <p class="mt-1 text-xs text-slate-600">${ex.listeningAudioName ? `Đã gắn: <strong>${esc(ex.listeningAudioName)}</strong>` : 'Gắn file nghe .mp3 có sẵn, hoặc dùng 2 giọng Nam-Nữ tự động ở dưới!'}</p>
+                      <h4 class="mt-1 text-sm font-extrabold text-indigo-950">File nghe MP3 (1 hoặc nhiều file)</h4>
+                      <p class="mt-1 text-xs text-slate-600">${playlist.length > 1 ? `Đã gắn <strong>${playlist.length} file nghe</strong> nối tiếp!` : ex.listeningAudioName ? `Đã gắn: <strong>${esc(ex.listeningAudioName)}</strong>` : 'Chọn 1 hoặc cùng lúc nhiều file .mp3/.wav để phát liền mạch!'}</p>
                     </div>
-                    <label class="mt-3 cursor-pointer rounded-xl bg-indigo-600 py-2 text-center text-xs font-extrabold text-white hover:bg-indigo-700">${ex.listeningAudioName ? 'Đổi file MP3' : 'Chọn file nghe (.mp3)'}<input id="impAudio" type="file" accept="audio/*" class="hidden" /></label>
+                    <label class="mt-3 cursor-pointer rounded-xl bg-indigo-600 py-2 text-center text-xs font-extrabold text-white hover:bg-indigo-700">${playlist.length ? 'Chọn bộ file nghe mới' : 'Chọn 1 hoặc nhiều file (.mp3)'}<input id="impAudio" type="file" accept="audio/*" multiple class="hidden" /></label>
                   </div>
                 </div>
 
@@ -2909,9 +3059,11 @@
                   <div data-cont-status class="text-xs font-semibold text-blue-700">
                     ${contListen.active && contListen.roomCode === room.roomCode
                       ? esc(contListen.statusText || '🔊 Đang phát File Nghe liền mạch...')
-                      : roomExam && (roomExam.listeningAudioName || roomExam.listeningAudioLink)
-                        ? `Sẵn sàng tự động phát file: ${esc(roomExam.listeningAudioName || roomExam.listeningAudioLink)} khi bấm Bắt đầu thi`
-                        : 'Sẵn sàng tự động đọc liền mạch 2 giọng Nam–Nữ Câu 1→30 (+10 giây chọn đáp án/câu) khi bấm Bắt đầu thi'}
+                      : roomExam && getExamListeningPlaylist(roomExam).length > 1
+                        ? `Sẵn sàng tự động phát liền mạch bộ ${getExamListeningPlaylist(roomExam).length} file nghe (+${gapSec} giây chọn đáp án sau mỗi file) khi bấm Bắt đầu thi`
+                        : roomExam && (roomExam.listeningAudioName || roomExam.listeningAudioLink)
+                          ? `Sẵn sàng tự động phát file: ${esc(roomExam.listeningAudioName || roomExam.listeningAudioLink)} khi bấm Bắt đầu thi`
+                          : 'Sẵn sàng tự động đọc liền mạch 2 giọng Nam–Nữ Câu 1→30 (+10 giây chọn đáp án/câu) khi bấm Bắt đầu thi'}
                   </div>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -2919,13 +3071,14 @@
                     <button data-action="teacher-play-cont-listen" class="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-extrabold text-white shadow hover:bg-blue-700">${contListen.active && contListen.roomCode === room.roomCode ? '🔄 Phát lại từ đầu' : '🔊 Bật File Nghe ngay'}</button>
                     ${contListen.active && contListen.roomCode === room.roomCode ? `
                       <button data-action="teacher-toggle-cont-listen" class="rounded-xl border border-blue-300 bg-white px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100">${contListen.paused ? '▶ Tiếp tục nghe' : '⏸ Tạm dừng nghe'}</button>
+                      ${contListen.mode === 'playlist' ? `<button data-action="teacher-next-pl-track" class="rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-indigo-700">⏭ File kế tiếp</button>` : ''}
                       ${contListen.mode === 'mp3' ? `<button data-action="teacher-trigger-gap" class="rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-amber-600">⏱ Đếm ${gapSec}s chọn đáp án</button>` : ''}
                     ` : ''}
                   ` : ''}
                 </div>
               </div>
 
-              ${contListen.active && contListen.roomCode === room.roomCode && contListen.mode === 'mp3' ? `
+              ${contListen.active && contListen.roomCode === room.roomCode && (contListen.mode === 'mp3' || contListen.mode === 'playlist') ? `
                 <div class="space-y-1">
                   <div class="flex justify-between text-[11px] font-bold text-blue-900">
                     <span>Tiến độ file nghe liền mạch</span>
@@ -4021,7 +4174,9 @@
       // Post-render Builder Audio Preview (<audio id="ebListenPreview">)
       if (state.editingExam && state.builderMode === 'listening') {
         const previewEl = document.getElementById('ebListenPreview');
-        const srcRef = (state.editingExam.listeningAudioLink && state.editingExam.listeningAudioLink.trim()) || state.editingExam.listeningAudioUrl;
+        const pl = getExamListeningPlaylist(state.editingExam);
+        const tr = pl[state.builderPreviewPlIdx] || pl[0];
+        const srcRef = (tr && tr.url) || (state.editingExam.listeningAudioLink && state.editingExam.listeningAudioLink.trim()) || state.editingExam.listeningAudioUrl;
         if (previewEl && srcRef) {
           resolveMedia(srcRef).then((resolved) => {
             const curEl = document.getElementById('ebListenPreview');
@@ -4203,14 +4358,35 @@
         state.editingExam.listeningAudioLink = e.target.value.trim();
         render();
       });
-      bind('impAudioMain', 'change', async (e) => {
-        const file = e.target.files[0]; if (!file || !state.editingExam) return;
+      const handleMultiAudioUpload = async (fileList, appendMode) => {
+        const files = Array.from(fileList || []).filter(Boolean);
+        if (!files.length || !state.editingExam) return;
         syncEditingQuestionFromDom();
-        state.editingExam.listeningAudioUrl = await saveMediaFile(file);
-        state.editingExam.listeningAudioName = file.name;
-        state.builderFeedback = `✓ Đã tải File Nghe liền mạch "${file.name}" lên đề thi!`;
+        // Tự động sắp xếp theo đúng thứ tự số tự nhiên (1, 2, ..., 10, ..., 30)
+        files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+        state.builderFeedback = `⏳ Đang tải ${files.length} file nghe lên đề thi...`;
         render();
-      });
+        const uploaded = [];
+        for (const f of files) {
+          const url = await saveMediaFile(f);
+          uploaded.push({ id: genId('tr'), name: f.name, url });
+        }
+        const curPl = appendMode ? getExamListeningPlaylist(state.editingExam).slice() : [];
+        const nextPl = [...curPl, ...uploaded];
+        state.editingExam.listeningPlaylist = nextPl;
+        state.editingExam.listeningAudioUrl = nextPl[0] ? nextPl[0].url : undefined;
+        state.editingExam.listeningAudioName = nextPl.length > 1
+          ? `${nextPl.length} file nghe liền mạch (${nextPl[0].name} → ${nextPl[nextPl.length - 1].name})`
+          : (nextPl[0] ? nextPl[0].name : undefined);
+        if (!appendMode) state.builderPreviewPlIdx = 0;
+        const gapS = Number(state.editingExam.listeningGapSec ?? 10);
+        state.builderFeedback = nextPl.length > 1
+          ? `✓ Đã tải ${appendMode ? 'thêm ' + uploaded.length + ' (tổng ' + nextPl.length + ')' : 'cùng lúc ' + nextPl.length} file nghe theo đúng thứ tự số! Khi bắt đầu thi sẽ tự phát nối tiếp & dừng ${gapS}s chọn đáp án sau mỗi file.`
+          : `✓ Đã tải File Nghe liền mạch "${uploaded[0].name}" lên đề thi!`;
+        render();
+      };
+      bind('impAudioMain', 'change', (e) => handleMultiAudioUpload(e.target.files, false));
+      bind('impAudioAppend', 'change', (e) => handleMultiAudioUpload(e.target.files, true));
       bind('stuFindName', 'input', (e) => { state.studentSearchText = e.target.value; render(); });
       bind('stuHistCode', 'input', (e) => { state.studentHistoryCode = e.target.value; });
       bind('qSec', 'change', () => { syncEditingQuestionFromDom(); render(); });
@@ -4330,21 +4506,14 @@
         render();
       });
 
-      bind('impAudio', 'change', async (e) => {
-        const file = e.target.files[0]; if (!file) return;
-        syncEditingQuestionFromDom();
-        state.editingExam.listeningAudioUrl = await saveMediaFile(file);
-        state.editingExam.listeningAudioName = file.name;
-        state.builderFeedback = `✓ Đã gắn file nghe "${file.name}" vào đề thi.`;
-        render();
-      });
+      bind('impAudio', 'change', (e) => handleMultiAudioUpload(e.target.files, false));
     }
 
     // =========================================================================
     // GLOBAL CLICK DELEGATION
     // =========================================================================
     document.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-mark-end-sec],[data-edit-q-detail],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-lview],[data-stu-rev-filter],[data-quick-hist]');
+      const btn = e.target.closest('[data-action],[data-teacher-tab],[data-start-exam],[data-edit-exam],[data-delete-exam],[data-eb-mode],[data-eb-sec-filter],[data-insert-spk],[data-grid-ans],[data-mark-end-sec],[data-edit-q-detail],[data-pl-preview],[data-pl-up],[data-pl-down],[data-pl-del],[data-select-q],[data-add-q],[data-set-correct],[data-select-room],[data-del-room],[data-dur-preset],[data-open-review],[data-room-cmd],[data-copy-url],[data-rev-tab],[data-rev-filter],[data-rev-q],[data-rev-att],[data-speak-text],[data-play-listen-q],[data-save-note-q],[data-sync-phone-q],[data-save-fb],[data-pick-stu],[data-export-stu],[data-inspect-att],[data-cls-tab],[data-edit-cls],[data-del-cls],[data-edit-stu],[data-del-stu],[data-stu-tab],[data-stu-choose],[data-pick-opt],[data-stu-nav],[data-stu-jump],[data-stu-lview],[data-stu-rev-filter],[data-quick-hist]');
       if (!btn) return;
       const d = btn.dataset;
       const data = getData();
@@ -4492,13 +4661,87 @@
       if (d.action === 'remove-exam-audio') {
         if (state.editingExam) {
           syncEditingQuestionFromDom();
+          state.editingExam.listeningPlaylist = [];
           state.editingExam.listeningAudioUrl = undefined;
           state.editingExam.listeningAudioName = undefined;
           state.editingExam.listeningAudioLink = '';
-          state.builderFeedback = 'Đã gỡ file nghe khỏi đề thi.';
+          state.builderPreviewPlIdx = 0;
+          state.builderFeedback = 'Đã xóa toàn bộ file nghe khỏi đề thi.';
           render();
         }
         return;
+      }
+      if (d.plPreview !== undefined) {
+        syncEditingQuestionFromDom();
+        state.builderPreviewPlIdx = Number(d.plPreview) || 0;
+        render();
+        setTimeout(() => {
+          const el = document.getElementById('ebListenPreview');
+          if (el) el.play().catch(() => {});
+        }, 120);
+        return;
+      }
+      if (d.plUp !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const pl = getExamListeningPlaylist(state.editingExam).slice();
+        const i = Number(d.plUp);
+        if (i > 0 && i < pl.length) {
+          [pl[i - 1], pl[i]] = [pl[i], pl[i - 1]];
+          state.editingExam.listeningPlaylist = pl;
+          state.editingExam.listeningAudioUrl = pl[0].url;
+          state.builderPreviewPlIdx = i - 1;
+          render();
+        }
+        return;
+      }
+      if (d.plDown !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const pl = getExamListeningPlaylist(state.editingExam).slice();
+        const i = Number(d.plDown);
+        if (i >= 0 && i < pl.length - 1) {
+          [pl[i + 1], pl[i]] = [pl[i], pl[i + 1]];
+          state.editingExam.listeningPlaylist = pl;
+          state.editingExam.listeningAudioUrl = pl[0].url;
+          state.builderPreviewPlIdx = i + 1;
+          render();
+        }
+        return;
+      }
+      if (d.plDel !== undefined && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const pl = getExamListeningPlaylist(state.editingExam).slice();
+        const i = Number(d.plDel);
+        if (i >= 0 && i < pl.length) {
+          pl.splice(i, 1);
+          state.editingExam.listeningPlaylist = pl;
+          state.editingExam.listeningAudioUrl = pl[0] ? pl[0].url : undefined;
+          state.editingExam.listeningAudioName = pl.length > 1
+            ? `${pl.length} file nghe liền mạch (${pl[0].name} → ${pl[pl.length - 1].name})`
+            : (pl[0] ? pl[0].name : undefined);
+          if (state.builderPreviewPlIdx >= pl.length) state.builderPreviewPlIdx = Math.max(0, pl.length - 1);
+          render();
+        }
+        return;
+      }
+      if (d.action === 'link-pl-questions' && state.editingExam) {
+        syncEditingQuestionFromDom();
+        const pl = getExamListeningPlaylist(state.editingExam);
+        if (!pl.length) return;
+        let lList = (state.editingExam.questions || []).filter((x) => x.section === 'listening');
+        if (lList.length < pl.length) {
+          const existingRead = (state.editingExam.questions || []).filter((x) => x.section === 'reading');
+          for (let n = lList.length + 1; n <= pl.length; n++) {
+            lList.push({ number: n, section: 'listening', prompt: `Câu ${n} (Nghe)`, listeningScript: '', options: ['', '', '', ''], correctOption: 0, points: 3, explanation: '' });
+          }
+          state.editingExam.questions = [...lList, ...existingRead];
+        }
+        const cnt = Math.min(lList.length, pl.length);
+        for (let i = 0; i < cnt; i++) {
+          lList[i].audioUrl = pl[i].url;
+          lList[i].audioName = pl[i].name;
+        }
+        state.builderFeedback = `✓ Đã tự động gắn ${cnt} file nghe vào đúng Câu 1 → Câu ${cnt} (sẵn sàng phát từng câu khi chữa bài)!`;
+        render(); return;
       }
       if (d.action === 'gen-listen-30') {
         syncEditingQuestionFromDom();
@@ -4871,6 +5114,10 @@
         if (contListen.paused) resumeContinuousListening();
         else pauseContinuousListening();
         render(); return;
+      }
+      if (d.action === 'teacher-next-pl-track') {
+        skipToNextPlaylistTrack();
+        return;
       }
       if (d.action === 'teacher-trigger-gap') {
         const room = data.rooms.find((r) => r.roomCode === state.activeRoomCode);
