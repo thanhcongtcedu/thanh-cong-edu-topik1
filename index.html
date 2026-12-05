@@ -104,6 +104,7 @@
         questions: (exam.questions || []).map((q) => ({
           ...q,
           imageUrl: q.imageUrl && q.imageUrl.length < 20000 ? q.imageUrl : undefined,
+          audioUrl: q.audioUrl && !q.audioUrl.startsWith('idb://') && q.audioUrl.length < 4000 ? q.audioUrl : undefined,
         })),
       };
     }
@@ -287,12 +288,13 @@
       pList.forEach((p) => { if (p.teacherFeedback) feedbackMap[p.attemptId] = p.teacherFeedback; });
       data.attempts.forEach((a) => { if (a.roomCode === roomCode && a.teacherFeedback) feedbackMap[a.id] = a.teacherFeedback; });
 
+      const safeVoiceCfg = { ...getVoiceSettings(), geminiApiKey: '' };
       publishTopic(`${MQTT_NS}/${roomCode}/state`, {
         room,
         exam: sanitizeExamForCloud(exam),
         roster,
         feedbackMap,
-        voiceSettings: getVoiceSettings(),
+        voiceSettings: safeVoiceCfg,
         updatedAt: Date.now(),
       }, true);
     }
@@ -563,20 +565,46 @@
     const DEFAULT_VOICE_CFG = {
       femaleVoiceURI: '',
       maleVoiceURI: '',
-      femalePitch: 1.12,
-      malePitch: 0.78,
+      femalePitch: 1.06,
+      malePitch: 0.98,          // Giữ tự nhiên khi có giọng Nam bản xứ (Edge InJoon / iOS Minsu / Android kod)
+      fallbackMalePitch: 0.56,  // Hạ trầm sâu trên giọng nội bộ khi trình duyệt (Chrome Windows) không có giọng Nam
       rate: 0.88,
       repeatCount: 2,
       playChime: true,
+      useGeminiTTS: false,
+      geminiApiKey: '',
+      geminiMaleVoice: 'Charon',
+      geminiFemaleVoice: 'Kore',
     };
+
+    const GEMINI_MALE_VOICES = [
+      { id: 'Charon', label: 'Charon — Nam trầm ấm chuẩn phát thanh viên TOPIK (Khuyên dùng)' },
+      { id: 'Orus', label: 'Orus — Nam chững chạc, rõ chữ' },
+      { id: 'Fenrir', label: 'Fenrir — Nam trầm sâu, mạnh mẽ' },
+      { id: 'Puck', label: 'Puck — Nam trẻ trung, tự nhiên' },
+    ];
+    const GEMINI_FEMALE_VOICES = [
+      { id: 'Kore', label: 'Kore — Nữ chuẩn phát thanh viên TOPIK (Khuyên dùng)' },
+      { id: 'Aoede', label: 'Aoede — Nữ dịu dàng, truyền cảm' },
+      { id: 'Leda', label: 'Leda — Nữ trẻ trung, trong trẻo' },
+    ];
 
     let audioPlayToken = 0;
     let activeAudioEl = null;
+    const geminiAudioCache = new Map();
 
     function getVoiceSettings() {
       try {
         const raw = localStorage.getItem(LS.voiceConfig);
-        if (raw) return { ...DEFAULT_VOICE_CFG, ...JSON.parse(raw) };
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          // Tự nâng cấp cấu hình cũ có malePitch 0.78 gây méo giọng Nam bản xứ
+          if (parsed && parsed.fallbackMalePitch === undefined && parsed.malePitch === 0.78) {
+            parsed.malePitch = 0.98;
+            parsed.fallbackMalePitch = 0.56;
+          }
+          return { ...DEFAULT_VOICE_CFG, ...parsed };
+        }
       } catch {}
       return { ...DEFAULT_VOICE_CFG };
     }
@@ -593,31 +621,46 @@
       return all.filter((v) => (v.lang || '').toLowerCase().startsWith('ko'));
     }
 
+    function isKoreanMaleVoiceName(name) {
+      return /injoon|bongjin|gookmin|hyunsu|minsu|jinho|seojun|ko-kr-x-kod|ko-kr-x-koc|\bkod\b|\bkoc\b|male|man|남/i.test(String(name || ''));
+    }
+    function isKoreanFemaleVoiceName(name) {
+      return /sunhi|heami|yuna|sora|seoyeon|jiyun|ko-kr-x-ism|ko-kr-x-kob|\bism\b|\bkob\b|female|woman|여/i.test(String(name || ''));
+    }
+    function isPitchIgnoringGoogleVoice(v) {
+      return !!(v && /google/i.test(v.name || '') && v.localService === false);
+    }
+
     function pickBestVoices(cfg) {
       const ko = getKoreanVoices();
-      const isFemaleName = (n) => /sunhi|heami|yuna|sora|seoyeon|jiyun|female|woman|여/i.test(n);
-      const isMaleName = (n) => /injoon|bongjin|gookmin|hyunsu|minsu|male|man|남/i.test(n);
       const isNatural = (n) => /online|natural|neural|google|enhanced|premium/i.test(n);
 
       let female = cfg.femaleVoiceURI ? ko.find((v) => v.voiceURI === cfg.femaleVoiceURI) : null;
       if (!female) {
-        female = ko.find((v) => isFemaleName(v.name) && isNatural(v.name))
-          || ko.find((v) => isFemaleName(v.name))
-          || ko.find((v) => isNatural(v.name) && !isMaleName(v.name))
+        female = ko.find((v) => isKoreanFemaleVoiceName(v.name) && isNatural(v.name))
+          || ko.find((v) => isNatural(v.name) && !isKoreanMaleVoiceName(v.name))
+          || ko.find((v) => isKoreanFemaleVoiceName(v.name))
           || ko[0] || null;
       }
 
       let male = cfg.maleVoiceURI ? ko.find((v) => v.voiceURI === cfg.maleVoiceURI) : null;
       if (!male) {
-        male = ko.find((v) => isMaleName(v.name) && isNatural(v.name))
-          || ko.find((v) => isMaleName(v.name))
-          || ko.find((v) => v !== female && !isFemaleName(v.name))
+        // 1. Ưu tiên giọng Nam bản xứ thật (Edge InJoon/Hyunsu/BongJin, iOS Minsu, Android ko-kr-x-kod/koc)
+        male = ko.find((v) => isKoreanMaleVoiceName(v.name) && isNatural(v.name))
+          || ko.find((v) => isKoreanMaleVoiceName(v.name))
+          // 2. Nếu máy KHÔNG có giọng Nam thật (như Chrome trên Windows):
+          // TUYỆT ĐỐI tránh Google 한국의 (remote voice bỏ qua pitch!) -> ưu tiên giọng localService (như Microsoft Heami) để hạ cao độ trầm thật sự!
+          || ko.find((v) => v.localService === true && !isPitchIgnoringGoogleVoice(v) && v !== female)
+          || ko.find((v) => v.localService === true && !isPitchIgnoringGoogleVoice(v))
+          || ko.find((v) => !isPitchIgnoringGoogleVoice(v))
           || ko.find((v) => v !== female)
           || ko[0] || null;
       }
 
+      const hasRealMaleVoice = !!(male && isKoreanMaleVoiceName(male.name));
+      const maleCanPitchShift = !!(male && !isPitchIgnoringGoogleVoice(male));
       const distinctSystemVoices = !!(female && male && female.voiceURI !== male.voiceURI);
-      return { female, male, distinctSystemVoices, totalKorean: ko.length };
+      return { female, male, hasRealMaleVoice, maleCanPitchShift, distinctSystemVoices, totalKorean: ko.length };
     }
 
     if ('speechSynthesis' in window) {
@@ -693,23 +736,134 @@
       updateAudioStatusBanner('');
     }
 
+    // Chuyển đổi dữ liệu PCM 16-bit 24kHz của Gemini TTS thành file WAV phát & tải trực tiếp
+    function pcm16Base64ToWavBlob(base64Str, sampleRate) {
+      const bin = atob(base64Str);
+      const pcmLen = bin.length;
+      const rate = sampleRate || 24000;
+      const buf = new ArrayBuffer(44 + pcmLen);
+      const view = new DataView(buf);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + pcmLen, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // Mono
+      view.setUint32(24, rate, true);
+      view.setUint32(28, rate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, pcmLen, true);
+      const out = new Uint8Array(buf, 44);
+      for (let i = 0; i < pcmLen; i++) out[i] = bin.charCodeAt(i);
+      return new Blob([buf], { type: 'audio/wav' });
+    }
+
+    async function generateGeminiDualVoiceWav(script, cfg) {
+      const apiKey = String((cfg && cfg.geminiApiKey) || '').trim();
+      if (!apiKey) throw new Error('Chưa nhập Gemini API Key.');
+      const turns = parseDialogueTurns(script);
+      if (!turns.length) throw new Error('Nội dung hội thoại đang trống.');
+      const maleVoice = (cfg && cfg.geminiMaleVoice) || 'Charon';
+      const femaleVoice = (cfg && cfg.geminiFemaleVoice) || 'Kore';
+      const speedDesc = Number(cfg.rate) <= 0.82 ? 'very slowly and clearly for beginner TOPIK I students'
+        : Number(cfg.rate) <= 0.92 ? 'at a clear, steady beginner TOPIK I listening exam pace'
+        : 'at a natural Korean announcer pace';
+
+      const normalizedDialogue = turns.map((t) => `${t.speaker === 'male' ? '남자' : '여자'}: ${t.text}`).join('\n');
+      const cacheKey = `${maleVoice}|${femaleVoice}|${speedDesc}|${normalizedDialogue}`;
+      if (geminiAudioCache.has(cacheKey)) return geminiAudioCache.get(cacheKey);
+
+      const hasBoth = turns.some((t) => t.speaker === 'male') && turns.some((t) => t.speaker === 'female');
+      const onlySpeaker = turns[0].speaker;
+      const speechConfig = hasBoth
+        ? {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs: [
+                { speaker: '남자', voiceConfig: { prebuiltVoiceConfig: { voiceName: maleVoice } } },
+                { speaker: '여자', voiceConfig: { prebuiltVoiceConfig: { voiceName: femaleVoice } } },
+              ],
+            },
+          }
+        : {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: onlySpeaker === 'male' ? maleVoice : femaleVoice },
+            },
+          };
+
+      const promptText = hasBoth
+        ? `Read this Korean TOPIK I listening exam dialogue ${speedDesc}, with clear Seoul pronunciation and natural pauses between turns:\n${normalizedDialogue}`
+        : `Read this Korean TOPIK I listening exam line ${speedDesc}, with clear standard Seoul pronunciation:\n${turns.map((t) => t.text).join('\n')}`;
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig,
+          },
+        }),
+      });
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try { const errJson = await resp.json(); detail = (errJson.error && errJson.error.message) || detail; } catch {}
+        throw new Error(detail);
+      }
+      const data = await resp.json();
+      const part = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts
+        ? data.candidates[0].content.parts.find((p) => p.inlineData && p.inlineData.data)
+        : null;
+      if (!part) throw new Error('Gemini không trả về dữ liệu âm thanh.');
+      const mime = String(part.inlineData.mimeType || '');
+      const rateMatch = mime.match(/rate=(\d+)/i);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      const wavBlob = mime.includes('wav') || mime.includes('mpeg') || mime.includes('mp3')
+        ? new Blob([Uint8Array.from(atob(part.inlineData.data), (c) => c.charCodeAt(0))], { type: mime })
+        : pcm16Base64ToWavBlob(part.inlineData.data, sampleRate);
+      const objectUrl = URL.createObjectURL(wavBlob);
+      const result = { blob: wavBlob, url: objectUrl };
+      geminiAudioCache.set(cacheKey, result);
+      return result;
+    }
+
+    function playAudioUrlOnce(url, token) {
+      return new Promise((resolve) => {
+        if (token !== audioPlayToken || !url) { resolve(); return; }
+        const audio = new Audio(url);
+        activeAudioEl = audio;
+        audio.onended = () => resolve();
+        audio.onerror = () => resolve();
+        audio.play().catch(() => resolve());
+      });
+    }
+
     function speakSingleUtterance(text, speaker, cfg, picked, token) {
       return new Promise((resolve) => {
         if (token !== audioPlayToken || !('speechSynthesis' in window)) { resolve(); return; }
         const u = new SpeechSynthesisUtterance(text);
         u.lang = 'ko-KR';
-        u.rate = Math.max(0.65, Math.min(1.25, Number(cfg.rate) || 0.88));
+        const baseRate = Math.max(0.65, Math.min(1.25, Number(cfg.rate) || 0.88));
         if (speaker === 'male') {
           if (picked.male) u.voice = picked.male;
-          // Nếu máy chỉ có 1 giọng hệ thống, dùng cao độ trầm hơn rõ rệt cho giọng Nam
-          u.pitch = picked.distinctSystemVoices
-            ? (Number(cfg.malePitch) || 0.92)
-            : Math.min(0.82, Number(cfg.malePitch) || 0.76);
+          if (picked.hasRealMaleVoice) {
+            // Có giọng Nam thật (InJoon / Hyunsu / Minsu / Android kod) -> giữ cao độ tự nhiên 0.98 để không bị méo tiếng!
+            u.pitch = Math.max(0.75, Math.min(1.15, Number(cfg.malePitch) || 0.98));
+            u.rate = baseRate;
+          } else {
+            // Không có giọng Nam thật (Chrome Windows) -> dùng giọng localService hạ trầm sâu & nhịp chắc hơn
+            u.pitch = Math.max(0.35, Math.min(0.95, Number(cfg.fallbackMalePitch) || 0.56));
+            u.rate = Math.max(0.68, baseRate * 0.94);
+          }
         } else {
           if (picked.female) u.voice = picked.female;
-          u.pitch = picked.distinctSystemVoices
-            ? (Number(cfg.femalePitch) || 1.05)
-            : Math.max(1.10, Number(cfg.femalePitch) || 1.14);
+          u.rate = baseRate;
+          u.pitch = Math.max(0.85, Math.min(1.30, Number(cfg.femalePitch) || 1.06));
         }
         u.onend = () => resolve();
         u.onerror = () => resolve();
@@ -722,13 +876,43 @@
       stopKoreanAudio();
       const token = audioPlayToken;
       const cfg = customCfg ? { ...DEFAULT_VOICE_CFG, ...customCfg } : getVoiceSettings();
-      const picked = pickBestVoices(cfg);
       const turns = parseDialogueTurns(script);
       if (!turns.length) return;
       const repeats = Math.max(1, Math.min(2, Number(cfg.repeatCount) || 1));
-
       const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
+      // Ưu tiên Giọng AI Phòng Thu Gemini (Nam & Nữ bản xứ 100%) nếu giáo viên đã bật & nhập API Key
+      if (cfg.useGeminiTTS && String(cfg.geminiApiKey || '').trim()) {
+        try {
+          updateAudioStatusBanner('✨ Đang tạo giọng AI Phòng Thu Nam & Nữ chuẩn TOPIK...');
+          const gen = await generateGeminiDualVoiceWav(script, cfg);
+          if (token !== audioPlayToken) return;
+          for (let rep = 1; rep <= repeats; rep++) {
+            if (token !== audioPlayToken) return;
+            if (cfg.playChime) {
+              updateAudioStatusBanner(`🔔 Chuẩn bị phát AI Phòng Thu (Lần ${rep}/${repeats})...`);
+              await playTopikChime();
+              if (token !== audioPlayToken) return;
+            }
+            updateAudioStatusBanner(`🎙 Đang phát Giọng AI Phòng Thu (${cfg.geminiMaleVoice} Nam / ${cfg.geminiFemaleVoice} Nữ) · Lần ${rep}/${repeats}`);
+            await playAudioUrlOnce(gen.url, token);
+            if (token !== audioPlayToken) return;
+            if (rep < repeats) {
+              updateAudioStatusBanner('⏳ Chuẩn bị nghe lại lần 2 (chuẩn TOPIK I)...');
+              await waitMs(1400);
+            }
+          }
+          if (token === audioPlayToken) updateAudioStatusBanner('');
+          return;
+        } catch (err) {
+          console.warn('[TCE Gemini TTS] Fallback to Web Speech:', err);
+          updateAudioStatusBanner(`⚠ AI Phòng Thu tạm lỗi (${err.message}) → đang tự chuyển giọng thiết bị...`);
+          await waitMs(900);
+          if (token !== audioPlayToken) return;
+        }
+      }
+
+      const picked = pickBestVoices(cfg);
       for (let rep = 1; rep <= repeats; rep++) {
         if (token !== audioPlayToken) return;
         if (cfg.playChime) {
@@ -739,7 +923,9 @@
         for (let i = 0; i < turns.length; i++) {
           if (token !== audioPlayToken) return;
           const t = turns[i];
-          const spLabel = t.speaker === 'male' ? '👨 Giọng Nam (남자)' : '👩 Giọng Nữ (여자)';
+          const spLabel = t.speaker === 'male'
+            ? (picked.hasRealMaleVoice ? `👨 Giọng Nam chuẩn (${picked.male.name.split(' ')[1] || '남자'})` : '👨 Giọng Nam trầm (남자)')
+            : '👩 Giọng Nữ (여자)';
           updateAudioStatusBanner(`🔊 Đang phát ${spLabel} · Lần ${rep}/${repeats}`);
           await speakSingleUtterance(t.text, t.speaker, cfg, picked, token);
           if (token !== audioPlayToken) return;
@@ -756,10 +942,34 @@
     async function playExamListeningQuestion(exam, qItem, roomVoiceCfg) {
       if (!qItem) return;
       stopKoreanAudio();
-      // Nếu đề có gắn file nghe MP3 riêng -> ưu tiên phát đúng đoạn audioStartSec..audioEndSec
+      const token = audioPlayToken;
+      const cfg = roomVoiceCfg ? { ...DEFAULT_VOICE_CFG, ...roomVoiceCfg } : getVoiceSettings();
+
+      // 1. Ưu tiên cao nhất: file audio MP3/WAV gắn riêng cho chính câu hỏi này (hoặc audio AI đã tạo & lưu)
+      if (qItem.audioUrl) {
+        const src = await resolveMedia(qItem.audioUrl);
+        if (src && token === audioPlayToken) {
+          const repeats = Math.max(1, Math.min(2, Number(cfg.repeatCount) || 1));
+          for (let rep = 1; rep <= repeats; rep++) {
+            if (token !== audioPlayToken) return;
+            if (cfg.playChime) await playTopikChime();
+            if (token !== audioPlayToken) return;
+            updateAudioStatusBanner(`🎵 Đang phát audio chuẩn Câu ${qItem.number} (Lần ${rep}/${repeats})...`);
+            await playAudioUrlOnce(src, token);
+            if (rep < repeats && token === audioPlayToken) {
+              updateAudioStatusBanner('⏳ Chuẩn bị nghe lại lần 2...');
+              await new Promise((r) => setTimeout(r, 1200));
+            }
+          }
+          if (token === audioPlayToken) updateAudioStatusBanner('');
+          return;
+        }
+      }
+
+      // 2. File MP3 chung toàn đề (theo mốc audioStartSec..audioEndSec)
       if (exam && exam.listeningAudioUrl) {
         const src = await resolveMedia(exam.listeningAudioUrl);
-        if (src) {
+        if (src && token === audioPlayToken) {
           const audio = new Audio(src);
           activeAudioEl = audio;
           const start = Number(qItem.audioStartSec) || 0;
@@ -778,8 +988,10 @@
           try { await audio.play(); return; } catch {}
         }
       }
+
+      // 3. Tự động đọc 2 giọng Nam & Nữ chuẩn TOPIK I
       const textToRead = qItem.listeningScript || qItem.passage || qItem.prompt || '';
-      if (textToRead) speakKorean(textToRead, roomVoiceCfg || getVoiceSettings());
+      if (textToRead) speakKorean(textToRead, cfg);
     }
 
     // IndexedDB for large MP3 / PDF files
@@ -1523,6 +1735,16 @@
       const cfg = getVoiceSettings();
       const koVoices = getKoreanVoices();
       const picked = pickBestVoices(cfg);
+      const malePitchVal = picked.hasRealMaleVoice ? Number(cfg.malePitch || 0.98) : Number(cfg.fallbackMalePitch || 0.56);
+      const malePitchMin = picked.hasRealMaleVoice ? '0.75' : '0.35';
+      const malePitchMax = picked.hasRealMaleVoice ? '1.15' : '0.95';
+      const voiceTag = (v) => {
+        if (isKoreanMaleVoiceName(v.name)) return ' [👨 Nam bản xứ]';
+        if (isPitchIgnoringGoogleVoice(v)) return ' [👩 Nữ Google - không chỉnh được độ trầm]';
+        if (isKoreanFemaleVoiceName(v.name)) return ' [👩 Nữ]';
+        return v.localService ? ' [Nội bộ]' : '';
+      };
+
       return `
         <div class="rounded-2xl border border-indigo-200 bg-white ${compact ? 'p-4' : 'p-6'} shadow-sm space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1530,44 +1752,71 @@
               <h3 class="text-sm font-extrabold text-slate-900">🎙 Cài đặt Âm thanh Phần Nghe TOPIK I (2 giọng Nam & Nữ)</h3>
               <p class="text-xs text-slate-500">Tự động nhận diện lượt thoại <code class="rounded bg-slate-100 px-1 font-bold text-blue-700">남자:</code> (Nam) và <code class="rounded bg-slate-100 px-1 font-bold text-rose-700">여자:</code> (Nữ) để đọc chuẩn hội thoại TOPIK I.</p>
             </div>
-            <div class="flex gap-1.5">
-              <button type="button" data-action="test-dual-voice" class="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-extrabold text-white shadow hover:bg-blue-700">🔊 Nghe thử 2 giọng Nam - Nữ</button>
-              <button type="button" data-action="stop-audio" class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100">⏹ Dừng</button>
+            <div class="flex flex-wrap gap-1.5">
+              <button type="button" data-action="test-female-voice" class="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-extrabold text-rose-700 hover:bg-rose-100">👩 Nghe thử Nữ</button>
+              <button type="button" data-action="test-male-voice" class="rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-extrabold text-blue-700 hover:bg-blue-100">👨 Nghe thử Nam</button>
+              <button type="button" data-action="test-dual-voice" class="rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-extrabold text-white shadow hover:bg-blue-700">🔊 Nghe thử Hội thoại Nam - Nữ</button>
+              <button type="button" data-action="stop-audio" class="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100">⏹ Dừng</button>
             </div>
           </div>
 
           <div data-audio-status class="${state.audioStatusText ? '' : 'hidden'} rounded-xl bg-blue-50 px-3 py-2 text-xs font-bold text-blue-800">${esc(state.audioStatusText)}</div>
 
+          <!-- Chẩn đoán giọng Nam trên trình duyệt hiện tại -->
+          ${cfg.useGeminiTTS && cfg.geminiApiKey ? `
+            <div class="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+              <strong>✨ Đang bật Giọng AI Phòng Thu (Gemini TTS):</strong> Giọng Nam <strong>${esc(cfg.geminiMaleVoice)}</strong> &amp; Giọng Nữ <strong>${esc(cfg.geminiFemaleVoice)}</strong> chuẩn phát thanh viên bản xứ 100% trên mọi trình duyệt!
+            </div>
+          ` : picked.hasRealMaleVoice ? `
+            <div class="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+              <strong>🟢 Đã phát hiện giọng Nam Hàn Quốc bản xứ thật:</strong> <span class="font-bold">${esc(picked.male.name)}</span> — hệ thống tự giữ cao độ tự nhiên (<strong>${malePitchVal.toFixed(2)}</strong>) để giọng Nam trầm ấm chuẩn nhất, không bị méo tiếng.
+            </div>
+          ` : `
+            <div class="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1">
+              <div><strong>⚠ Lưu ý quan trọng về Giọng Nam trên trình duyệt này:</strong> Chrome trên Windows chỉ cài sẵn giọng Nữ (<em>Google 한국의</em> không cho chỉnh độ trầm). Hệ thống đã tự chuyển giọng Nam sang giọng nội bộ (${esc(picked.male ? picked.male.name : 'mặc định')}) và hạ trầm sâu (${malePitchVal.toFixed(2)}) để tách biệt Nam/Nữ.</div>
+              <div class="text-[11px] text-amber-900">💡 <strong>2 cách để nghe Giọng Nam chuẩn 100% người Hàn thật:</strong> (1) Mở trang này bằng <strong>Microsoft Edge</strong> (có sẵn miễn phí giọng Nam <em>Microsoft InJoon Online (Natural)</em> cực chuẩn!), hoặc (2) Bật mục <strong>✨ Giọng AI Phòng Thu (Gemini TTS)</strong> ngay bên dưới!</div>
+            </div>
+          `}
+
           <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
             <!-- Giọng Nữ -->
             <div class="rounded-xl border border-rose-200 bg-rose-50/40 p-3.5 space-y-2.5">
-              <div class="text-xs font-extrabold text-rose-800">👩 Giọng Nữ (여자)</div>
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-extrabold text-rose-800">👩 Giọng Nữ (여자)</span>
+                <button type="button" data-action="test-female-voice" class="rounded-lg bg-white px-2 py-0.5 text-[11px] font-bold text-rose-700 border border-rose-200 hover:bg-rose-50">▶ Thử Nữ</button>
+              </div>
               <div>
                 <label class="mb-1 block text-[11px] font-semibold text-slate-600">Chọn giọng tiếng Hàn cho Nữ</label>
                 <select id="vcFemaleVoice" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold">
                   <option value="">✨ Tự động chọn giọng Nữ chuẩn nhất (${esc(picked.female ? picked.female.name : 'Mặc định ko-KR')})</option>
-                  ${koVoices.map((v) => `<option value="${esc(v.voiceURI)}" ${cfg.femaleVoiceURI === v.voiceURI ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')}
+                  ${koVoices.map((v) => `<option value="${esc(v.voiceURI)}" ${cfg.femaleVoiceURI === v.voiceURI ? 'selected' : ''}>${esc(v.name)}${voiceTag(v)}</option>`).join('')}
                 </select>
               </div>
               <div>
-                <div class="flex justify-between text-[11px] font-semibold text-slate-600"><span>Cao độ giọng Nữ</span><span id="vcFemalePitchVal">${Number(cfg.femalePitch).toFixed(2)}</span></div>
-                <input id="vcFemalePitch" type="range" min="0.90" max="1.35" step="0.02" value="${cfg.femalePitch}" class="w-full accent-rose-600" />
+                <div class="flex justify-between text-[11px] font-semibold text-slate-600"><span>Cao độ giọng Nữ (mặc định 1.06)</span><span id="vcFemalePitchVal">${Number(cfg.femalePitch).toFixed(2)}</span></div>
+                <input id="vcFemalePitch" type="range" min="0.88" max="1.30" step="0.02" value="${cfg.femalePitch}" class="w-full accent-rose-600" />
               </div>
             </div>
 
             <!-- Giọng Nam -->
             <div class="rounded-xl border border-blue-200 bg-blue-50/40 p-3.5 space-y-2.5">
-              <div class="text-xs font-extrabold text-blue-800">👨 Giọng Nam (남자)</div>
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-extrabold text-blue-800">👨 Giọng Nam (남자) ${picked.hasRealMaleVoice ? '<span class="ml-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800">Nam bản xứ</span>' : '<span class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800">Hạ trầm nội bộ</span>'}</span>
+                <button type="button" data-action="test-male-voice" class="rounded-lg bg-white px-2 py-0.5 text-[11px] font-bold text-blue-700 border border-blue-200 hover:bg-blue-50">▶ Thử Nam</button>
+              </div>
               <div>
                 <label class="mb-1 block text-[11px] font-semibold text-slate-600">Chọn giọng tiếng Hàn cho Nam</label>
                 <select id="vcMaleVoice" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold">
                   <option value="">✨ Tự động chọn giọng Nam chuẩn nhất (${esc(picked.male ? picked.male.name : 'Mặc định ko-KR')})</option>
-                  ${koVoices.map((v) => `<option value="${esc(v.voiceURI)}" ${cfg.maleVoiceURI === v.voiceURI ? 'selected' : ''}>${esc(v.name)} (${esc(v.lang)})</option>`).join('')}
+                  ${koVoices.map((v) => `<option value="${esc(v.voiceURI)}" ${cfg.maleVoiceURI === v.voiceURI ? 'selected' : ''}>${esc(v.name)}${voiceTag(v)}</option>`).join('')}
                 </select>
               </div>
               <div>
-                <div class="flex justify-between text-[11px] font-semibold text-slate-600"><span>Cao độ giọng Nam (càng thấp càng trầm)</span><span id="vcMalePitchVal">${Number(cfg.malePitch).toFixed(2)}</span></div>
-                <input id="vcMalePitch" type="range" min="0.55" max="1.05" step="0.02" value="${cfg.malePitch}" class="w-full accent-blue-600" />
+                <div class="flex justify-between text-[11px] font-semibold text-slate-600">
+                  <span>${picked.hasRealMaleVoice ? 'Cao độ giọng Nam bản xứ (khuyên 0.96–1.00)' : 'Độ trầm giọng Nam (kéo xuống 0.45–0.60 để trầm rõ)'}</span>
+                  <span id="vcMalePitchVal">${malePitchVal.toFixed(2)}</span>
+                </div>
+                <input id="vcMalePitch" type="range" min="${malePitchMin}" max="${malePitchMax}" step="0.02" value="${malePitchVal}" data-is-real-male="${picked.hasRealMaleVoice ? '1' : '0'}" class="w-full accent-blue-600" />
               </div>
             </div>
           </div>
@@ -1595,9 +1844,48 @@
             </label>
           </div>
 
+          <!-- Tùy chọn nâng cao: Giọng AI Phòng Thu Gemini Multi-Speaker TTS (Nam & Nữ bản xứ 100%) -->
+          <div class="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="text-xs font-extrabold text-indigo-900">✨ Tùy chọn nâng cao: Giọng AI Phòng Thu chuẩn phát thanh viên TOPIK (Gemini TTS)</div>
+                <div class="text-[11px] text-slate-600">Tạo giọng Nam &amp; Nữ người Hàn bản xứ 100% chuẩn phòng thu (chạy mượt cả trên Chrome, lưu thành file WAV cho từng câu). Key chỉ lưu riêng trên trình duyệt máy giáo viên.</div>
+              </div>
+              <label class="flex cursor-pointer items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-extrabold text-indigo-800 border border-indigo-200 shadow-sm">
+                <input id="vcUseGemini" type="checkbox" ${cfg.useGeminiTTS ? 'checked' : ''} class="h-4 w-4 accent-indigo-600" />
+                Bật Giọng AI Phòng Thu
+              </label>
+            </div>
+            <div class="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-[11px] font-bold text-slate-600">Gemini API Key (miễn phí tại aistudio.google.com)</label>
+                <input id="vcGeminiKey" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="AIzaSy..." class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-bold text-blue-700">👨 Giọng Nam AI Phòng Thu</label>
+                <select id="vcGeminiMale" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold">
+                  ${GEMINI_MALE_VOICES.map((v) => `<option value="${v.id}" ${cfg.geminiMaleVoice === v.id ? 'selected' : ''}>${v.label}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-bold text-rose-700">👩 Giọng Nữ AI Phòng Thu</label>
+                <select id="vcGeminiFemale" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold">
+                  ${GEMINI_FEMALE_VOICES.map((v) => `<option value="${v.id}" ${cfg.geminiFemaleVoice === v.id ? 'selected' : ''}>${v.label}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[11px] text-slate-500">Mẹo: Sau khi nhập Key, bấm <strong>"✨ Nghe thử AI Phòng Thu"</strong> hoặc vào trình soạn đề bấm <strong>"✨ Tạo &amp; lưu audio AI"</strong> từng câu.</span>
+              <button type="button" data-action="test-gemini-voice" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">✨ Nghe thử AI Phòng Thu</button>
+            </div>
+          </div>
+
           <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-3.5 py-2 text-[11px] text-slate-600">
-            <span>Phát hiện <strong>${picked.totalKorean}</strong> giọng tiếng Hàn trên thiết bị này.${!picked.distinctSystemVoices ? ' (Đã bật tự phân tách cao độ Nam trầm / Nữ sáng rõ rệt; khuyên dùng trình duyệt <strong>Microsoft Edge</strong> trên Windows để có sẵn 2 giọng Neural tự nhiên <em>SunHi Nữ</em> & <em>InJoon Nam</em> chuẩn như người bản xứ!)' : ' Đã kích hoạt 2 giọng Nam & Nữ riêng biệt!'}</span>
-            <button type="button" data-action="save-voice-cfg" class="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">💾 Lưu giọng đọc</button>
+            <span>Phát hiện <strong>${picked.totalKorean}</strong> giọng tiếng Hàn trên thiết bị này${picked.hasRealMaleVoice ? ' · <strong class="text-emerald-700">Có giọng Nam bản xứ</strong>' : ' · Đang dùng chế độ tách trầm nội bộ cho Nam'}.</span>
+            <div class="flex gap-2">
+              <button type="button" data-action="reset-voice-cfg" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100">↺ Mặc định</button>
+              <button type="button" data-action="save-voice-cfg" class="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">💾 Lưu &amp; đồng bộ phòng</button>
+            </div>
           </div>
         </div>
       `;
@@ -1730,6 +2018,24 @@
                           </div>
                           <div data-audio-status class="${state.audioStatusText ? '' : 'hidden'} rounded-lg bg-white px-2.5 py-1 text-[11px] font-bold text-blue-800">${esc(state.audioStatusText)}</div>
                           <textarea id="qPassage" rows="4" placeholder="남자: 오늘 날씨가 어때요?&#10;여자: 아주 맑고 따뜻해요." class="font-kr w-full rounded-lg border border-blue-200 bg-white px-3 py-2 text-sm leading-relaxed focus:border-blue-500 focus:outline-none">${esc(q.listeningScript || '')}</textarea>
+                          <!-- Audio MP3/WAV riêng hoặc tạo AI Phòng Thu cho từng câu nghe -->
+                          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-white px-3 py-2">
+                            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span class="font-bold text-indigo-900">🎵 Audio riêng câu ${q.number}:</span>
+                              ${q.audioUrl ? `
+                                <span class="rounded bg-emerald-100 px-2 py-0.5 font-bold text-emerald-800">✓ ${esc(q.audioName || 'Audio chuẩn đã gắn')}</span>
+                                <button type="button" data-action="play-q-audio" class="rounded-lg bg-emerald-600 px-2 py-0.5 font-bold text-white hover:bg-emerald-700">▶ Phát</button>
+                                <button type="button" data-action="remove-q-audio" class="rounded-lg border border-rose-200 px-2 py-0.5 font-bold text-rose-600 hover:bg-rose-50">🗑 Xóa</button>
+                              ` : `<span class="text-slate-500">Chưa có (sẽ tự đọc 2 giọng Nam &amp; Nữ)</span>`}
+                            </div>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <label class="cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 hover:bg-indigo-100">
+                                📂 Tải MP3/WAV câu này
+                                <input id="impQAudio" type="file" accept="audio/*" class="hidden" />
+                              </label>
+                              <button type="button" data-action="gen-q-ai-audio" class="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700">✨ Tạo audio AI Nam-Nữ</button>
+                            </div>
+                          </div>
                           ${ex.listeningAudioName ? `
                             <div class="flex flex-wrap items-center gap-3 text-xs text-indigo-800">
                               <span class="font-bold">🎵 Mốc file MP3:</span>
@@ -3055,15 +3361,25 @@
       const rt = document.getElementById('vcRate');
       const rp = document.getElementById('vcRepeat');
       const ch = document.getElementById('vcChime');
+      const ug = document.getElementById('vcUseGemini');
+      const gk = document.getElementById('vcGeminiKey');
+      const gm = document.getElementById('vcGeminiMale');
+      const gf = document.getElementById('vcGeminiFemale');
+      const isRealMale = mp ? mp.dataset.isRealMale === '1' : false;
       return {
         ...cur,
         femaleVoiceURI: fv ? fv.value : cur.femaleVoiceURI,
         maleVoiceURI: mv ? mv.value : cur.maleVoiceURI,
         femalePitch: fp ? Number(fp.value) : cur.femalePitch,
-        malePitch: mp ? Number(mp.value) : cur.malePitch,
+        malePitch: mp && isRealMale ? Number(mp.value) : cur.malePitch,
+        fallbackMalePitch: mp && !isRealMale ? Number(mp.value) : cur.fallbackMalePitch,
         rate: rt ? Number(rt.value) : cur.rate,
         repeatCount: rp ? Number(rp.value) : cur.repeatCount,
         playChime: ch ? ch.checked : cur.playChime,
+        useGeminiTTS: ug ? ug.checked : cur.useGeminiTTS,
+        geminiApiKey: gk ? gk.value.trim() : cur.geminiApiKey,
+        geminiMaleVoice: gm ? gm.value : cur.geminiMaleVoice,
+        geminiFemaleVoice: gf ? gf.value : cur.geminiFemaleVoice,
       };
     }
 
@@ -3147,13 +3463,28 @@
         if (q) q.imageUrl = await saveMediaFile(file);
         render();
       });
+      bind('impQAudio', 'change', async (e) => {
+        const file = e.target.files[0]; if (!file || !state.editingExam) return;
+        syncEditingQuestionFromDom();
+        const q = state.editingExam.questions[state.editingQIdx];
+        if (q) {
+          q.audioUrl = await saveMediaFile(file);
+          q.audioName = file.name;
+          state.builderFeedback = `✓ Đã gắn file audio "${file.name}" cho Câu ${q.number}.`;
+        }
+        render();
+      });
       bind('ebQuickPaste', 'input', (e) => { state.builderPasteText = e.target.value; });
       bind('ebKeyStr', 'input', (e) => { state.builderKeyString = e.target.value; });
       bind('vcFemalePitch', 'input', (e) => { const el = document.getElementById('vcFemalePitchVal'); if (el) el.textContent = Number(e.target.value).toFixed(2); });
       bind('vcMalePitch', 'input', (e) => { const el = document.getElementById('vcMalePitchVal'); if (el) el.textContent = Number(e.target.value).toFixed(2); });
-      ['vcFemaleVoice', 'vcMaleVoice', 'vcRate', 'vcRepeat', 'vcChime'].forEach((id) => {
-        bind(id, 'change', () => { saveVoiceSettings(readVoiceFormValues()); });
+      ['vcFemaleVoice', 'vcMaleVoice', 'vcRate', 'vcRepeat', 'vcChime', 'vcUseGemini', 'vcGeminiMale', 'vcGeminiFemale'].forEach((id) => {
+        bind(id, 'change', () => {
+          saveVoiceSettings(readVoiceFormValues());
+          if (id === 'vcMaleVoice' || id === 'vcFemaleVoice' || id === 'vcUseGemini') render();
+        });
       });
+      bind('vcGeminiKey', 'change', () => { saveVoiceSettings(readVoiceFormValues()); });
 
       // File Importers inside Exam Builder
       bind('impExcel', 'change', async (e) => {
@@ -3359,10 +3690,82 @@
         else alert('Hãy nhập hội thoại phần Nghe (VD: 남자: ... và 여자: ...) trước khi nghe thử!');
         return;
       }
+      if (d.action === 'play-q-audio') {
+        const q = state.editingExam && state.editingExam.questions[state.editingQIdx];
+        if (q) playExamListeningQuestion(state.editingExam, q);
+        return;
+      }
+      if (d.action === 'remove-q-audio') {
+        syncEditingQuestionFromDom();
+        const q = state.editingExam && state.editingExam.questions[state.editingQIdx];
+        if (q) { q.audioUrl = undefined; q.audioName = undefined; }
+        render(); return;
+      }
+      if (d.action === 'gen-q-ai-audio') {
+        syncEditingQuestionFromDom();
+        const q = state.editingExam && state.editingExam.questions[state.editingQIdx];
+        const cfg = getVoiceSettings();
+        if (!q || !q.listeningScript) {
+          alert('Hãy nhập nội dung hội thoại (남자: ... / 여자: ...) trước khi tạo audio AI!');
+          return;
+        }
+        if (!cfg.geminiApiKey) {
+          alert('Vui lòng sang tab "🎙 Giọng đọc & Cài đặt" (hoặc tab "3. Tải file & Cài đặt 2 giọng") nhập Gemini API Key miễn phí trước để tạo audio phòng thu Nam-Nữ!');
+          return;
+        }
+        (async () => {
+          try {
+            updateAudioStatusBanner(`✨ Đang tạo audio AI Phòng Thu Nam-Nữ cho Câu ${q.number}...`);
+            const gen = await generateGeminiDualVoiceWav(q.listeningScript, cfg);
+            const file = new File([gen.blob], `TOPIK1_Cau${q.number}_AI.wav`, { type: 'audio/wav' });
+            q.audioUrl = await saveMediaFile(file);
+            q.audioName = `AI Phòng Thu (${cfg.geminiMaleVoice}/${cfg.geminiFemaleVoice})`;
+            state.builderFeedback = `✓ Đã tạo & lưu audio AI Phòng Thu chuẩn Nam-Nữ cho Câu ${q.number}!`;
+            updateAudioStatusBanner('');
+            render();
+            playExamListeningQuestion(state.editingExam, q);
+          } catch (err) {
+            updateAudioStatusBanner('');
+            alert('Không thể tạo audio AI: ' + (err && err.message ? err.message : String(err)));
+          }
+        })();
+        return;
+      }
+      if (d.action === 'test-female-voice') {
+        const cfg = saveVoiceSettings(readVoiceFormValues());
+        speakKorean('여자: 안녕하세요? 저는 한국어 선생님입니다. 오늘 날씨가 정말 좋네요.', { ...cfg, repeatCount: 1 });
+        return;
+      }
+      if (d.action === 'test-male-voice') {
+        const cfg = saveVoiceSettings(readVoiceFormValues());
+        speakKorean('남자: 안녕하세요? 반갑습니다. 오후에 같이 공원에 산책하러 갈까요?', { ...cfg, repeatCount: 1 });
+        return;
+      }
       if (d.action === 'test-dual-voice') {
         const cfg = saveVoiceSettings(readVoiceFormValues());
-        speakKorean('남자: 안녕하세요? 오늘 날씨가 정말 좋네요.\n여자: 네, 맞아요. 오후에 같이 공원에 산책하러 갈까요?', cfg);
+        speakKorean('남자: 안녕하세요? 오늘 날씨가 정말 좋네요.\n여자: 네, 맞아요. 오후에 같이 공원에 산책하러 갈까요?', { ...cfg, repeatCount: 1 });
         return;
+      }
+      if (d.action === 'test-gemini-voice') {
+        const cfg = saveVoiceSettings({ ...readVoiceFormValues(), useGeminiTTS: true });
+        if (!cfg.geminiApiKey) {
+          alert('Hãy dán Gemini API Key (lấy miễn phí tại aistudio.google.com) vào ô bên trên trước khi bấm nghe thử!');
+          return;
+        }
+        render();
+        speakKorean('남자: 안녕하세요? 오늘 날씨가 정말 좋네요.\n여자: 네, 맞아요. 오후에 같이 공원에 산책하러 갈까요?', { ...cfg, repeatCount: 1 });
+        return;
+      }
+      if (d.action === 'reset-voice-cfg') {
+        const cur = getVoiceSettings();
+        saveVoiceSettings({
+          ...DEFAULT_VOICE_CFG,
+          geminiApiKey: cur.geminiApiKey,
+          useGeminiTTS: cur.useGeminiTTS,
+          geminiMaleVoice: cur.geminiMaleVoice,
+          geminiFemaleVoice: cur.geminiFemaleVoice,
+        });
+        render(); return;
       }
       if (d.action === 'save-voice-cfg') {
         saveVoiceSettings(readVoiceFormValues());
